@@ -15,13 +15,13 @@ from cube import Cube
 
 
 # ==============================================================================
-# 1. ARCHIVE PROCESSING & CYCLE COMPUTATION (GPU-Chunked)
+# 1. ARCHIVE PROCESSING & ORDER COMPUTATION (GPU-Chunked)
 # ==============================================================================
 
 class ArchiveProcessor:
     """
     Reads raw htm4.zip paths, steps endpoints via Cube class, calculates 
-    permutation cycle lengths in GPU chunks, and saves a master memmap index.
+    permutation order (cycle length) in GPU chunks, and saves a master memmap index.
     """
     @staticmethod
     def process_archive(
@@ -61,7 +61,7 @@ class ArchiveProcessor:
                 c.act(act)
             endpoints_np[idx] = c.state.copy()
 
-        # 3. Vectorized GPU Chunked Permutation Cycle Calculation
+        # 3. Vectorized GPU Chunked Permutation Order Calculation
         action_perms_gpu = torch.tensor(Cube.actions, device=device, dtype=torch.long)
 
         cycle_lengths = np.zeros(num_paths, dtype=np.int32)
@@ -124,7 +124,7 @@ class ArchiveProcessor:
 
 
 class MasterArchiveReader:
-    """Reader class to inspect master archive metadata and extract paths by cycle length."""
+    """Reader class to inspect master archive metadata and extract paths by order family."""
     def __init__(self, archive_dir: str = "master_archive_data"):
         with open(os.path.join(archive_dir, "master_meta.json"), "r") as f:
             self.meta = json.load(f)
@@ -138,23 +138,46 @@ class MasterArchiveReader:
 
     def print_metadata(self):
         print(f"Archive Total Paths: {self.num_paths:,}")
-        print("Cycle Length Distribution:")
+        print("Order (Cycle Length) Distribution:")
         for c, cnt in sorted(self.meta["cycle_counts"].items(), key=lambda x: int(x[0])):
-            print(f"  Cycle Length {int(c):>3d}: {cnt:>8,} paths")
+            print(f"  Order {int(c):>3d}: {cnt:>8,} paths")
+
+    def get_paths_by_order(self, order_filter: int | list[int] | None = None) -> dict[int, np.ndarray]:
+        """
+        Returns a dictionary mapping order -> np.ndarray of paths.
+        If order_filter is None, returns all available order families.
+        """
+        if order_filter is None:
+            orders = [int(c) for c in self.meta["cycle_counts"].keys()]
+        elif isinstance(order_filter, int):
+            orders = [order_filter]
+        else:
+            orders = [int(o) for o in order_filter]
+
+        orders = sorted(list(set(orders)))
+        grouped_paths = {}
+        for o in orders:
+            indices = np.where(self.cycles == o)[0]
+            if len(indices) > 0:
+                grouped_paths[o] = np.array(self.paths[indices])
+            else:
+                print(f"Warning: No paths found in archive for order {o}.")
+        return grouped_paths
 
     def get_paths_by_cycle(self, cycle_length: int) -> np.ndarray:
+        """Backward-compatible helper for single cycle retrieval."""
         indices = np.where(self.cycles == cycle_length)[0]
         return np.array(self.paths[indices])
 
 
 # ==============================================================================
-# 2. DATASET BUILDER (Global Distance Building & Stratification)
+# 2. DATASET BUILDER (Stratified Order Harvesting & Geodesic Building)
 # ==============================================================================
 
 class DatasetBuilder:
     """
-    Pipeline for generating global manifold distances, train/val splits,
-    meta-group bin packing, and stratified datasets.
+    Pipeline for generating global manifold distances across arbitrary group orders,
+    fair quota allocation, two-tier diversity sampling, and train/val stratification.
     """
     def __init__(self, archive_dir: str = "master_archive_data"):
         self.reader = MasterArchiveReader(archive_dir)
@@ -162,7 +185,8 @@ class DatasetBuilder:
     def build_dataset(
         self,
         output_dir: str = "precomputed_rubiks_data",
-        num_select: int = 1000,
+        num_select: int | dict[int, int] = 1000,
+        order_filter: int | list[int] | None = None,
         cycle_filter: int | None = None,
         max_shared_prefix: int = 3,
         prefix_decay: float = 0.85,
@@ -172,35 +196,82 @@ class DatasetBuilder:
         off_path_penalty: float = 0.1,
         branch_depth_k: int = 2,
         target_num_meta_groups: int = 5,
-        anchors: list[int] = [0,1,2,3],
+        anchors: list[int] = [0, 1, 2, 3],
         random_seed: int | None = 42
     ):
         os.makedirs(output_dir, exist_ok=True)
         print(f"\n=== Building Dataset in {output_dir} ===")
 
-        # 1. Filter candidate paths by cycle length
-        if cycle_filter is not None:
-            candidate_paths = self.reader.get_paths_by_cycle(cycle_filter)
+        # Backward compatibility: map cycle_filter to order_filter if supplied
+        if cycle_filter is not None and order_filter is None:
+            order_filter = cycle_filter
+
+        # 1. Fetch available candidate paths grouped by order family
+        order_groups = self.reader.get_paths_by_order(order_filter)
+        if not order_groups:
+            raise ValueError(f"No paths found matching order_filter={order_filter}.")
+
+        raw_counts = {o: len(paths) for o, paths in order_groups.items()}
+
+        # 2. Compute per-order quotas via max-min fair allocation
+        if isinstance(num_select, dict):
+            quotas = {o: min(raw_counts.get(o, 0), num_select.get(o, 0)) for o in order_groups}
         else:
-            candidate_paths = np.array(self.reader.paths)
+            quotas = self._allocate_quotas(raw_counts, want=num_select)
 
-        print(f"Candidate pool size: {len(candidate_paths):,} paths.")
+        print("\nPer-Order Selection Quotas:")
+        for o, q in quotas.items():
+            print(f"  Order {o:>3d}: Target {q:>5,} | Available {raw_counts[o]:>6,}")
 
-        # 2. Trie Prefix Filtering
-        candidate_paths = self._filter_trie_prefixes(candidate_paths, max_shared_prefix)
-        print(f"{len(candidate_paths)} Remaining paths after Trie filtering.")
+        # 3. Two-Tier Diversity: Trie Filtering with Seeded FPS Fallback
+        selected_seed_list = []
+        for o, candidate_paths in order_groups.items():
+            order_quota = quotas.get(o, 0)
+            if order_quota <= 0:
+                continue
 
-        # 3. Farthest Point Sampling (FPS)
-        selected_paths = self._run_farthest_point_sampling(
-            candidate_paths, num_select, prefix_decay, random_seed=random_seed
-        )
+            accepted, rejected = self._filter_trie_prefixes_with_rejected(
+                candidate_paths, max_shared_prefix=max_shared_prefix
+            )
 
-        # 4. Fully expand all selected seed paths globally
-        print("\nExpanding seed paths globally across shifts, actions, and inversions...")
-        shifted_paths = self._apply_cyclic_shifts(selected_paths, shift_offsets or list(range(20)))
+            if len(accepted) >= order_quota:
+                # Primary Tier: Enough candidates survived Trie pruning
+                chosen = self._run_seeded_fps(
+                    accepted,
+                    num_select=order_quota,
+                    prefix_decay=prefix_decay,
+                    random_seed=random_seed
+                )
+            else:
+                # Fallback Tier: Keep all accepted, harvest deficit from rejected pool
+                deficit = order_quota - len(accepted)
+                print(f"  Order {o:>3d}: Trie yielded {len(accepted)} / {order_quota}. Harvesting {deficit} via seeded FPS from rejected pool.")
+                
+                fallback = self._run_seeded_fps(
+                    rejected,
+                    num_select=deficit,
+                    initial_seeds=accepted,
+                    prefix_decay=prefix_decay,
+                    random_seed=random_seed
+                )
+                chosen = np.vstack([accepted, fallback]) if len(accepted) > 0 else fallback
+
+            selected_seed_list.append(chosen)
+
+        if not selected_seed_list:
+            raise ValueError("No seed paths were selected across the specified orders.")
+
+        selected_paths = np.vstack(selected_seed_list)
+        print(f"\nTotal stratified seed paths selected: {len(selected_paths):,}")
+
+        # 4. Global Orbit Expansion (Shifts, Actions, and Inversions)
+        resolved_shifts = shift_offsets if shift_offsets is not None else [0]
+        shifted_paths = self._apply_cyclic_shifts(selected_paths, resolved_shifts)
+
         action_transforms = np.array(Cube.action_transforms, dtype=np.uint8)
+        resolved_transforms = transform_indices if transform_indices is not None else list(range(48))
         transformed_paths = self._apply_action_transformations(
-            shifted_paths, action_transforms, transform_indices or list(range(48))
+            shifted_paths, action_transforms, resolved_transforms
         )
         all_expanded_paths = self._apply_reversed_antiactions(transformed_paths)
         all_expanded_paths = np.unique(all_expanded_paths, axis=0)
@@ -226,7 +297,7 @@ class DatasetBuilder:
         print(f"Split {num_paths:,} expanded paths -> Train Paths: {len(train_path_indices):,}, Val Paths: {len(val_path_indices):,}")
 
         # Extract training endpoints
-        train_endpoints = [path_endpoints[i] for i in train_path_indices]
+        train_endpoints = [path_endpoints[i] for i in sorted(train_path_indices)]
         train_endpoints_np = np.array(train_endpoints, dtype=np.uint8)
 
         # 7. Disjoint State Extraction: Remove validation path states from training distance lookup
@@ -241,12 +312,11 @@ class DatasetBuilder:
 
         for s_bytes, (pen_d, raw_d) in distance_table.items():
             state_arr = np.frombuffer(s_bytes, dtype='uint8')
-            # Keep Distance 0 and 1 in training guaranteed
+            # Guaranteed anchors in training set
             if raw_d in anchors:
                 train_inputs.append(state_arr)
                 train_penalized_targets.append(pen_d)
                 train_raw_targets.append(raw_d)
-                # Also include in val for validation checking
                 val_inputs.append(state_arr)
                 val_penalized_targets.append(pen_d)
                 val_raw_targets.append(raw_d)
@@ -276,7 +346,6 @@ class DatasetBuilder:
 
         meta_groups = self._pack_meta_groups(raw_dist_counts, target_num_bins=target_num_meta_groups)
 
-        # Assign meta-group index to each training sample
         raw_to_group = {}
         for g_idx, group in enumerate(meta_groups):
             for d in group["raw_distances"]:
@@ -284,7 +353,7 @@ class DatasetBuilder:
 
         train_meta_group_ids = np.array([raw_to_group[d] for d in train_raw_targets], dtype=np.int32)
 
-        # 9. Compute Effective Class Weights based on Sampler Intra-Group Frequency
+        # 9. Compute Effective Class Weights
         meta_group_counts = np.array([g["total_count"] for g in meta_groups], dtype=np.float32)
         meta_group_weights = meta_group_counts.sum() / (len(meta_groups) * meta_group_counts)
 
@@ -295,17 +364,14 @@ class DatasetBuilder:
             group_total = float(g["total_count"])
             for d in g["raw_distances"]:
                 count_d = max(raw_dist_counts.get(d, 0), 1)
-                # Class weight relative to intra-group probability distribution
                 class_weights[d] = group_total / count_d
 
-        # Smooth and clamp extreme weights to stabilize training
         class_weights = np.sqrt(class_weights)
         class_weights = np.clip(class_weights, a_min=0.1, a_max=20.0)
         active_mask = class_weights > 0
         if active_mask.any():
             class_weights[active_mask] /= class_weights[active_mask].mean()
 
-        # Display Dataset Statistics Summary
         print("\n" + "=" * 60)
         print("RAW DISTANCE COUNTS (Training Set):")
         for d in sorted(raw_dist_counts.keys()):
@@ -333,13 +399,11 @@ class DatasetBuilder:
             val_raw_targets
         )
 
-        # Export training endpoints memmap
         endpoints_path = os.path.join(output_dir, "train_endpoints.dat")
         ep_mmap = np.memmap(endpoints_path, dtype='uint8', mode='w+', shape=train_endpoints_np.shape)
         ep_mmap[:] = train_endpoints_np[:]
         ep_mmap.flush()
 
-        # Export metadata JSON
         meta_export = {
             "num_train_samples": len(train_inputs),
             "num_val_samples": len(val_inputs),
@@ -355,44 +419,86 @@ class DatasetBuilder:
 
         print(f"=== Refactored Dataset Pipeline Completed Successfully ===\n")
 
-    def _filter_trie_prefixes(
+    def _allocate_quotas(self, has: dict[int, int], want: int) -> dict[int, int]:
+        """
+        Max-min fair quota allocation prioritizing scarce order families first.
+        Uses ceiling division so integer remainders naturally land on smaller pools.
+        """
+        target = min(want, sum(has.values()))
+        # Sort ascending by availability: scarcest orders evaluated first
+        sorted_items = sorted(has.items(), key=lambda x: x[1])
+        counts = {k: 0 for k in has}
+
+        remaining_budget = target
+        for i, (k, available) in enumerate(sorted_items):
+            if remaining_budget <= 0:
+                break
+            remaining_families = len(sorted_items) - i
+            # Ceiling division: (num + den - 1) // den
+            fair_share = (remaining_budget + remaining_families - 1) // remaining_families
+            take = min(available, fair_share)
+            counts[k] = take
+            remaining_budget -= take
+
+        return counts
+
+    def _filter_trie_prefixes_with_rejected(
         self,
         paths: np.ndarray,
         max_shared_prefix: int,
         max_paths_per_prefix: int = 1,
-    ) -> np.ndarray:
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Partitions candidate paths into accepted and rejected arrays based on shared prefixes."""
         prefix_counts = {}
-        unique_indices = []
+        accepted_indices = []
+        rejected_indices = []
 
-        for idx, path in enumerate(
-            tqdm(paths, desc="Trie prefix filtering", unit="path")
-        ):
+        for idx, path in enumerate(paths):
             prefix = tuple(path[:max_shared_prefix])
             count = prefix_counts.get(prefix, 0)
-
             if count < max_paths_per_prefix:
                 prefix_counts[prefix] = count + 1
-                unique_indices.append(idx)
+                accepted_indices.append(idx)
+            else:
+                rejected_indices.append(idx)
 
-        return paths[unique_indices]
+        accepted = paths[accepted_indices] if accepted_indices else np.empty((0, paths.shape[1]), dtype=paths.dtype)
+        rejected = paths[rejected_indices] if rejected_indices else np.empty((0, paths.shape[1]), dtype=paths.dtype)
+        return accepted, rejected
 
-    def _run_farthest_point_sampling(
-        self, candidates: np.ndarray, num_select: int, prefix_decay: float = 0.85, random_seed: int = 42
+    def _run_seeded_fps(
+        self,
+        candidates: np.ndarray,
+        num_select: int,
+        initial_seeds: np.ndarray | None = None,
+        prefix_decay: float = 0.85,
+        random_seed: int | None = 42
     ) -> np.ndarray:
+        """Runs Farthest Point Sampling, optionally conditioned on already accepted seed paths."""
         num_candidates, path_length = candidates.shape
+        if num_candidates == 0 or num_select <= 0:
+            return np.empty((0, path_length), dtype=candidates.dtype)
+
         num_select = min(num_select, num_candidates)
-
-        rng = np.random.default_rng(random_seed)
-        first_idx = rng.integers(0, num_candidates)
-
         weights = (prefix_decay ** np.arange(path_length, dtype=np.float32))
-        selected_indices = [first_idx]
 
-        mismatches = (candidates != candidates[first_idx])
-        min_distances = np.sum(mismatches * weights, axis=1)
+        # Condition distance search against initial seed pool if provided
+        if initial_seeds is not None and len(initial_seeds) > 0:
+            min_distances = np.full(num_candidates, np.inf, dtype=np.float32)
+            for seed in initial_seeds:
+                d = np.sum((candidates != seed) * weights, axis=1)
+                min_distances = np.minimum(min_distances, d)
+            first_idx = int(np.argmax(min_distances))
+            selected_indices = [first_idx]
+        else:
+            rng = np.random.default_rng(random_seed)
+            first_idx = int(rng.integers(0, num_candidates))
+            selected_indices = [first_idx]
+            mismatches = (candidates != candidates[first_idx])
+            min_distances = np.sum(mismatches * weights, axis=1)
 
-        for _ in tqdm(range(1, num_select), desc="Farthest Point Sampling", unit="seed"):
-            next_idx = np.argmax(min_distances)
+        for _ in range(1, num_select):
+            next_idx = int(np.argmax(min_distances))
             selected_indices.append(next_idx)
 
             mismatches = (candidates != candidates[next_idx])
@@ -439,11 +545,9 @@ class DatasetBuilder:
     def _compute_global_distance_table(
         self, paths: np.ndarray, off_path_penalty: float, branch_depth_k: int
     ) -> tuple[dict, list]:
-        # Dictionary mapping state bytes -> (penalized_distance, raw_distance)
         distance_table = {}
         path_endpoints = []
 
-        # Solved state initialization
         solved_cube = Cube()
         distance_table[bytes(solved_cube.state)] = (0.0, 0)
 
@@ -481,15 +585,11 @@ class DatasetBuilder:
                             distance_table[adj_bytes] = (adj_penalized_d, adj_raw_d)
                             frontier.append((adj.state, base_raw_d, adj_depth))
 
-            # Remember final endpoint of this path as sticker indices
             path_endpoints.append(cube.state.copy())
 
         return distance_table, path_endpoints
 
     def _pack_meta_groups(self, raw_counts: dict[int, int], target_num_bins: int) -> list[dict]:
-        """
-        Groups contiguous distance classes into topologically smooth intervals.
-        """
         sorted_distances = sorted(raw_counts.keys())
         chunks = np.array_split(sorted_distances, target_num_bins)
 
@@ -540,7 +640,7 @@ class DatasetBuilder:
 
 
 # ==============================================================================
-# 3. STRATIFIED SAMPLER & DATASET
+# 3. STRATIFIED SAMPLER & MMAP DATASET
 # ==============================================================================
 
 class StratifiedMetaGroupSampler(Sampler):
@@ -553,7 +653,6 @@ class StratifiedMetaGroupSampler(Sampler):
         self.batch_size = batch_size
         self.num_samples = len(meta_group_ids)
 
-        # Pre-group index offsets by meta-group
         self.group_indices = {}
         unique_groups = np.unique(meta_group_ids)
         for g_id in unique_groups:
@@ -562,11 +661,9 @@ class StratifiedMetaGroupSampler(Sampler):
         self.num_groups = len(unique_groups)
 
     def __iter__(self):
-        # Draw balanced batches across meta-groups
         sampled_indices = []
         samples_per_group = self.batch_size // self.num_groups
 
-        # Shuffle indices inside each group
         shuffled_groups = {g_id: np.random.permutation(indices) for g_id, indices in self.group_indices.items()}
         group_ptrs = {g_id: 0 for g_id in self.group_indices}
 
@@ -577,8 +674,7 @@ class StratifiedMetaGroupSampler(Sampler):
             for g_id in shuffled_groups:
                 ptr = group_ptrs[g_id]
                 g_idxs = shuffled_groups[g_id]
-                
-                # Wrap-around if pointer exceeds available group samples
+
                 if ptr + samples_per_group > len(g_idxs):
                     shuffled_groups[g_id] = np.random.permutation(self.group_indices[g_id])
                     ptr = 0
@@ -621,10 +717,10 @@ class RubikMmapDataset(Dataset):
         self.input_type = input_type
         if self.input_type == "onehot":
             self.lookup_map = np.eye(6, dtype=np.float32)
-        elif self.input_type == "orthoginal":
-            self.lookup_map = np.array(Cube.orthoginal_map, dtype=np.float32)
+        elif self.input_type == "orthogonal":
+            self.lookup_map = np.array(Cube.orthogonal_map, dtype=np.float32)
         else:
-            raise ValueError(f"Invalid input_type '{input_type}'. Expected 'onehot' or 'orthoginal'.")
+            raise ValueError(f"Invalid input_type '{input_type}'. Expected 'onehot' or 'orthogonal'.")
 
         self.inputs = np.memmap(os.path.join(subset_dir, "inputs.dat"), dtype='uint8', mode='r', shape=(self.num_samples, 54))
         self.targets = np.memmap(os.path.join(subset_dir, "targets.dat"), dtype='float32', mode='r', shape=(self.num_samples,))
@@ -658,10 +754,10 @@ class RubikMmapDataset(Dataset):
             y_tensor = from_numpy(y_target)
 
         elif self.target_type == "onehot":
-          class_idx = int(np.clip(np.round(penalized_d), 0, self.num_classes - 1))
-          y_target = np.zeros(self.num_classes, dtype=np.float32)
-          y_target[class_idx] = 1.0
-          y_tensor = from_numpy(y_target)
+            class_idx = int(np.clip(np.round(penalized_d), 0, self.num_classes - 1))
+            y_target = np.zeros(self.num_classes, dtype=np.float32)
+            y_target[class_idx] = 1.0
+            y_tensor = from_numpy(y_target)
 
         else:  # "scalar"
             y_tensor = tensor(penalized_d, dtype=float32)
@@ -695,10 +791,9 @@ class RubikDataModule(LightningDataModule):
         self.enable_online_rotations = enable_online_rotations
         self.rotation_permutations = torch.tensor(Cube.rotations, dtype=torch.long)
 
-        self.feat_dim = 3 if self.input_type == "orthoginal" else 6
+        self.feat_dim = 3 if self.input_type == "orthogonal" else 6
         self.input_dim = 54 * self.feat_dim
 
-        # Load metadata JSON for loss function class weights
         meta_json_path = os.path.join(data_dir, "dataset_meta.json")
         if os.path.exists(meta_json_path):
             with open(meta_json_path, "r") as f:
@@ -710,18 +805,18 @@ class RubikDataModule(LightningDataModule):
             self.meta_group_weights = None
 
     def setup(self, stage=None):
-      self.train_ds = RubikMmapDataset(
-          os.path.join(self.data_dir, "train"),
-          input_type=self.input_type,
-          target_type=self.target_type,
-          num_classes=self.num_classes  # Ensure num_classes is forwarded
-      )
-      self.val_ds = RubikMmapDataset(
-          os.path.join(self.data_dir, "val"),
-          input_type=self.input_type,
-          target_type=self.target_type,
-          num_classes=self.num_classes  # Ensure num_classes is forwarded
-      )
+        self.train_ds = RubikMmapDataset(
+            os.path.join(self.data_dir, "train"),
+            input_type=self.input_type,
+            target_type=self.target_type,
+            num_classes=self.num_classes
+        )
+        self.val_ds = RubikMmapDataset(
+            os.path.join(self.data_dir, "val"),
+            input_type=self.input_type,
+            target_type=self.target_type,
+            num_classes=self.num_classes
+        )
 
     def collate_fn_train(self, batch):
         inputs, targets = zip(*batch)
@@ -794,15 +889,15 @@ if __name__ == "__main__":
     reader = MasterArchiveReader(MASTER_DIR)
     reader.print_metadata()
 
-    # Step 2: Build Global Distance Dataset with Non-Contiguous Meta-Groups
+    # Step 2: Build Global Distance Dataset with Multi-Order Quotas and Seeded FPS
     builder = DatasetBuilder(MASTER_DIR)
     builder.build_dataset(
         output_dir=DATASET_DIR,
-        cycle_filter=2,
-        num_select=2,
+        order_filter=[21, 3, 2, 63],            # Accepts int, list of orders, or None for all
+        num_select=10,                    # Auto max-min fair allocation across orders
         max_shared_prefix=3,
-        shift_offsets=[0, 4, 8, 12, 16],
-        transform_indices=list(range(48)),
+        shift_offsets=[0],                 # Pure unshifted geodesics (no seam noise)
+        transform_indices=list(range(48)), # Full Oh symmetry group
         off_path_penalty=0.1,
         branch_depth_k=2,
         target_num_meta_groups=5,
@@ -837,5 +932,5 @@ if __name__ == "__main__":
     if dm.class_weights is not None:
         print(f"Class Weights Loaded (Shape {dm.class_weights.shape}):\n{dm.class_weights}...")
     print(f"input dimension:{dm.input_dim}\nfeature dimension:{dm.feat_dim} ")
-    #delete the pieces so it exits without waiting for workers
+    
     del train_loader, val_loader, dm, builder, reader
