@@ -1,0 +1,22 @@
+{
+  "solver": "BeamSearchSolver",
+  "budget": 42,
+  "deduplicated": true,
+  "total": 14875,
+  "solved": 13809,
+  "dead": 0,
+  "timeout": 1066,
+  "solve_rate": 0.9283361344537815,
+  "move_distribution": {
+    "15": 95,
+    "16": 48,
+    "19": 261,
+    "20": 13400,
+    "24": 1,
+    "25": 1,
+    "26": 1,
+    "28": 1,
+    "29": 1
+  },
+  "beam_width": 1
+}

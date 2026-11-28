@@ -1,0 +1,18 @@
+{
+  "solver": "GreedySolver",
+  "budget": 42,
+  "deduplicated": true,
+  "total": 14875,
+  "solved": 14797,
+  "dead": 0,
+  "timeout": 78,
+  "solve_rate": 0.9947563025210084,
+  "move_distribution": {
+    "15": 522,
+    "16": 117,
+    "17": 88,
+    "18": 45,
+    "19": 1137,
+    "20": 12888
+  }
+}

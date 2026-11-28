@@ -404,3 +404,133 @@ class BidirectionalGreedySolver(BaseSolver):
       path=[],
       final_state=tuple(fwd_cube.state)
     )
+
+
+class BeamSearchSolver(BaseSolver):
+  """
+  Batched Breadth-First Beam Search with Lipschitz Continuity Filtering.
+
+  At each depth, evaluates all 18 neighbors for every state in the active beam
+  in a single batched GPU pass. Rejects any child candidate that violates the
+  metric graph's 1-move Lipschitz bound:
+      h(parent) - h(child) <= max_delta_h
+
+  This prevents Out-Of-Distribution (OOD) heuristic sinks from contaminating
+  the beam and pruning true geodesics.
+  """
+  def __init__(
+    self,
+    model,
+    max_steps: int = 42,
+    device: str = "cpu",
+    beam_width: int = 16,
+    max_delta_h: float = 1.05,
+    eval_batch_size: int = 2048,
+  ):
+    super().__init__(model, max_steps, device)
+    self.beam_width = max(1, int(beam_width))
+    self.max_delta_h = float(max_delta_h)
+    self.eval_batch_size = max(18, int(eval_batch_size))
+
+  def _predict_batched(self, probes_np: np.ndarray) -> np.ndarray:
+    num_items = probes_np.shape[0]
+    if num_items <= self.eval_batch_size:
+      batch = torch.from_numpy(probes_np).to(self.device)
+      with torch.no_grad():
+        return self.model(batch).reshape(-1).cpu().numpy()
+
+    preds = []
+    with torch.no_grad():
+      for start in range(0, num_items, self.eval_batch_size):
+        chunk = torch.from_numpy(probes_np[start:start + self.eval_batch_size]).to(self.device)
+        preds.append(self.model(chunk).reshape(-1).cpu().numpy())
+    return np.concatenate(preds, axis=0)
+
+  def solve(self, cube: Cube) -> SolveResult:
+    if cube.isSolved():
+      return SolveResult(status=SolveStatus.SOLVED, moves=0, path=[], final_state=tuple(cube.state))
+
+    start_state = tuple(cube.state)
+    # Beam stores tuples of: (state_tuple, path_list, parent_heuristic_value)
+    beam: list[tuple[tuple, list[int], float | None]] = [(start_state, [], None)]
+    visited: set[tuple] = {start_state}
+
+    probe_cube = Cube()
+    step_cube = Cube()
+
+    for step in range(1, self.max_steps + 1):
+      # 1. Collect 18-neighbor probes across the entire active beam
+      probe_list = []
+      for state, _, _ in beam:
+        probe_cube.setState(np.array(state, dtype=np.uint8))
+        probe_list.append(np.asarray(probe_cube.getProbe(), dtype=np.float32))
+
+      all_probes = np.concatenate(probe_list, axis=0)  # (len(beam) * 18, input_dim)
+      all_preds = self._predict_batched(all_probes)
+
+      # On step 1, infer the root node's h from its best neighbor + 1.0
+      if step == 1:
+        root_h = float(np.min(all_preds)) + 1.0
+        beam = [(b_state, b_path, root_h) for b_state, b_path, _ in beam]
+
+      sorted_flat_indices = np.argsort(all_preds)
+      next_beam: list[tuple[tuple, list[int], float]] = []
+      fallback_candidates: list[tuple[tuple, list[int], float]] = []
+
+      # 2. Extract top candidates enforcing Lipschitz bound: h(parent) - h(child) <= max_delta_h
+      for flat_idx in sorted_flat_indices:
+        beam_idx = int(flat_idx // 18)
+        action = int(flat_idx % 18)
+        child_pred = float(all_preds[flat_idx])
+
+        parent_state, parent_path, parent_h = beam[beam_idx]
+
+        step_cube.setState(np.array(parent_state, dtype=np.uint8))
+        step_cube.act(action)
+        cand_state = tuple(step_cube.state)
+
+        if step_cube.isSolved():
+          return SolveResult(
+            status=SolveStatus.SOLVED,
+            moves=step,
+            path=parent_path + [action],
+            final_state=cand_state,
+          )
+
+        if cand_state not in visited:
+          # Track valid unvisited candidates for fallback
+          if len(fallback_candidates) < self.beam_width:
+            fallback_candidates.append((cand_state, parent_path + [action], child_pred))
+
+          # Lipschitz filter: reject drops steeper than 1 move (+ tolerance)
+          if parent_h is not None and (parent_h - child_pred) > self.max_delta_h:
+            continue
+
+          visited.add(cand_state)
+          next_beam.append((cand_state, parent_path + [action], child_pred))
+          if len(next_beam) >= self.beam_width:
+            break
+
+      # Fallback: if every candidate got pruned by Lipschitz, accept the best unvisited states
+      if not next_beam and fallback_candidates:
+        for cand_state, path, pred in fallback_candidates:
+          visited.add(cand_state)
+          next_beam.append((cand_state, path, pred))
+
+      if not next_beam:
+        return SolveResult(
+          status=SolveStatus.DEAD,
+          moves=step - 1,
+          path=[],
+          final_state=beam[0][0],
+        )
+
+      beam = next_beam
+
+    return SolveResult(
+      status=SolveStatus.TIMEOUT,
+      moves=self.max_steps,
+      path=[],
+      final_state=beam[0][0],
+    )
+  
