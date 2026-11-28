@@ -174,7 +174,7 @@ class ReverseGreedySolver(BaseSolver):
         return SolveResult(
           status=SolveStatus.DEAD,
           moves=step - 1,
-          path=[],
+          path=[self._antiaction_map[m] for m in reversed(actions_from_solved)],
           final_state=tuple(curr_cube.state)
         )
 
@@ -203,7 +203,7 @@ class ReverseGreedySolver(BaseSolver):
     return SolveResult(
       status=SolveStatus.TIMEOUT,
       moves=self.max_steps,
-      path=[],
+      path=[self._antiaction_map[m] for m in reversed(actions_from_solved)],
       final_state=tuple(curr_cube.state)
     )
 
@@ -303,10 +303,11 @@ class BidirectionalGreedySolver(BaseSolver):
 
     for step in range(1, self.max_steps + 1):
       if not fwd_alive and not rev_alive:
+        best_path = fwd_path + [self._antiaction_map[m] for m in reversed(rev_path)]
         return SolveResult(
           status=SolveStatus.DEAD,
           moves=step - 1,
-          path=[],
+          path=best_path,
           final_state=tuple(fwd_cube.state)
         )
 
@@ -398,10 +399,11 @@ class BidirectionalGreedySolver(BaseSolver):
             sol = fwd_visited[next_rev_state] + [self._antiaction_map[m] for m in reversed(rev_path)]
             return self._verify_solution(target_state, sol)
 
+    best_path = fwd_path + [self._antiaction_map[m] for m in reversed(rev_path)]
     return SolveResult(
       status=SolveStatus.TIMEOUT,
       moves=self.max_steps,
-      path=[],
+      path=best_path,
       final_state=tuple(fwd_cube.state)
     )
 
@@ -521,7 +523,7 @@ class BeamSearchSolver(BaseSolver):
         return SolveResult(
           status=SolveStatus.DEAD,
           moves=step - 1,
-          path=[],
+          path=beam[0][1],
           final_state=beam[0][0],
         )
 
@@ -530,7 +532,6 @@ class BeamSearchSolver(BaseSolver):
     return SolveResult(
       status=SolveStatus.TIMEOUT,
       moves=self.max_steps,
-      path=[],
+      path=beam[0][1],
       final_state=beam[0][0],
     )
-  
