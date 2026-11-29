@@ -29,6 +29,8 @@ class Cube():
   (29,32,35,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,45,21,22,46,24,25,47,27,28,0,30,31,1,33,34,2,44,43,42,41,40,39,38,37,36,20,23,26,48,49,50,51,52,53),
   (20,23,26,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,29,21,22,32,24,25,35,27,28,45,30,31,46,33,34,47,42,39,36,43,40,37,44,41,38,0,1,2,48,49,50,51,52,53))
 
+  anti_actions = (2, 1, 0, 5, 4, 3, 8, 7, 6, 11, 10, 9, 14, 13, 12, 17, 16, 15)
+
   rotations = (
   (0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53),
 
@@ -276,7 +278,31 @@ if __name__ == "__main__":
   print(f"All notation tests passed. Unique states across notation cycles: {len(all_notation_states)}\n")
 
 
-  # 2. Rotation Cycle Tests & Anti-Rotation Mapping
+  # 2. Action Inverses (Anti-Actions) Tests
+  print("--- Testing Actions & Computing Anti-Actions ---")
+  computed_anti_actions = []
+
+  for a1_idx in range(len(Cube.actions)):
+    found_inverse = False
+    for a2_idx in range(len(Cube.actions)):
+      cube = Cube()
+      cube.act(a1_idx)
+      cube.act(a2_idx)
+      if cube.isSolved():
+        computed_anti_actions.append(a2_idx)
+        found_inverse = True
+        break
+    assert found_inverse, f"Could not find inverse action for action {a1_idx}"
+
+  computed_anti_actions_tuple = tuple(computed_anti_actions)
+  assert Cube.anti_actions == computed_anti_actions_tuple, (
+    f"Cube.anti_actions {Cube.anti_actions} != computed {computed_anti_actions_tuple}"
+  )
+  print(f"Computed anti_actions: {computed_anti_actions_tuple}")
+  print("--- Anti-Actions correctly defined ---\n")
+
+
+  # 3. Rotation Cycle Tests & Anti-Rotation Mapping
   print("--- Testing Rotations & Computing Anti-Rotations ---")
   all_rotation_states = set()
   
@@ -339,7 +365,7 @@ if __name__ == "__main__":
 
   anti_rotations_tuple = tuple(anti_rotations_map[i] for i in range(len(Cube.rotations)))
 
-  assert Cube.anti_rotations == anti_rotations_tuple, f"Cube.anti_rotations is not equal to computed anti_rotations"
+  assert Cube.anti_rotations == anti_rotations_tuple, "Cube.anti_rotations is not equal to computed anti_rotations"
 
   print(f"All rotation tests passed. Unique state representations across non-identity rotations: {len(all_rotation_states)}\n")
 
@@ -370,7 +396,7 @@ if __name__ == "__main__":
   assert tuple(action_transforms_48) == Cube.action_transforms, "Action Transforms incorrectly defined"
   print("--- Action Transforms correctly defined ---\n")
 
-  # 3. orthogonal Encoding Tests
+  # 4. Orthogonal Encoding Tests
   print("--- Testing Orthogonal Encodings ---")
   
   # A. Solved Cube Properties

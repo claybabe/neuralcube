@@ -117,18 +117,6 @@ class ReverseGreedySolver(BaseSolver):
   """
   def __init__(self, model, max_steps: int = 42, device: str = "cpu"):
     super().__init__(model, max_steps, device)
-    self._antiaction_map = self._build_antiaction_map()
-
-  def _build_antiaction_map(self) -> dict[int, int]:
-    actions_mat = np.array(Cube.actions, dtype=np.int32)
-    identity = np.arange(actions_mat.shape[1])
-    antiaction_map = {}
-    for i in range(18):
-      for j in range(18):
-        if np.array_equal(actions_mat[j, actions_mat[i]], identity):
-          antiaction_map[i] = j
-          break
-    return antiaction_map
 
   def solve(self, cube: Cube) -> SolveResult:
     target_state = np.array(cube.state, dtype=np.uint8)
@@ -174,7 +162,7 @@ class ReverseGreedySolver(BaseSolver):
         return SolveResult(
           status=SolveStatus.DEAD,
           moves=step - 1,
-          path=[self._antiaction_map[m] for m in reversed(actions_from_solved)],
+          path=[Cube.anti_actions[m] for m in reversed(actions_from_solved)],
           final_state=tuple(curr_cube.state)
         )
 
@@ -186,7 +174,7 @@ class ReverseGreedySolver(BaseSolver):
 
       if np.array_equal(curr_cube.state, target_state):
         # Shoes-and-socks: invert AND reverse to get E -> Solved
-        forward_solution = [self._antiaction_map[m] for m in reversed(actions_from_solved)]
+        forward_solution = [Cube.anti_actions[m] for m in reversed(actions_from_solved)]
 
         verifier = Cube()
         verifier.setState(target_state)
@@ -203,7 +191,7 @@ class ReverseGreedySolver(BaseSolver):
     return SolveResult(
       status=SolveStatus.TIMEOUT,
       moves=self.max_steps,
-      path=[self._antiaction_map[m] for m in reversed(actions_from_solved)],
+      path=[Cube.anti_actions[m] for m in reversed(actions_from_solved)],
       final_state=tuple(curr_cube.state)
     )
 
@@ -219,18 +207,6 @@ class BidirectionalGreedySolver(BaseSolver):
   """
   def __init__(self, model, max_steps: int = 42, device: str = "cpu"):
     super().__init__(model, max_steps, device)
-    self._antiaction_map = self._build_antiaction_map()
-
-  def _build_antiaction_map(self) -> dict[int, int]:
-    actions_mat = np.array(Cube.actions, dtype=np.int32)
-    identity = np.arange(actions_mat.shape[1])
-    antiaction_map = {}
-    for i in range(18):
-      for j in range(18):
-        if np.array_equal(actions_mat[j, actions_mat[i]], identity):
-          antiaction_map[i] = j
-          break
-    return antiaction_map
 
   def _find_one_step_bridge(
     self,
@@ -250,11 +226,11 @@ class BidirectionalGreedySolver(BaseSolver):
       if cand_state in opposite_visited:
         if is_forward:
           rev_path = opposite_visited[cand_state]
-          sol = curr_path + [action] + [self._antiaction_map[m] for m in reversed(rev_path)]
+          sol = curr_path + [action] + [Cube.anti_actions[m] for m in reversed(rev_path)]
         else:
           fwd_path = opposite_visited[cand_state]
           rev_path = curr_path + [action]
-          sol = fwd_path + [self._antiaction_map[m] for m in reversed(rev_path)]
+          sol = fwd_path + [Cube.anti_actions[m] for m in reversed(rev_path)]
 
         if best_solution is None or len(sol) < len(best_solution):
           best_solution = sol
@@ -303,7 +279,7 @@ class BidirectionalGreedySolver(BaseSolver):
 
     for step in range(1, self.max_steps + 1):
       if not fwd_alive and not rev_alive:
-        best_path = fwd_path + [self._antiaction_map[m] for m in reversed(rev_path)]
+        best_path = fwd_path + [Cube.anti_actions[m] for m in reversed(rev_path)]
         return SolveResult(
           status=SolveStatus.DEAD,
           moves=step - 1,
@@ -364,7 +340,7 @@ class BidirectionalGreedySolver(BaseSolver):
           fwd_visited[next_fwd_state] = fwd_path
 
           if next_fwd_state in rev_visited:
-            sol = fwd_path + [self._antiaction_map[m] for m in reversed(rev_visited[next_fwd_state])]
+            sol = fwd_path + [Cube.anti_actions[m] for m in reversed(rev_visited[next_fwd_state])]
             return self._verify_solution(target_state, sol)
 
       # 4. Mid-step bridge check on rev_cube against the just-updated fwd_visited (catches even-length meets)
@@ -396,10 +372,10 @@ class BidirectionalGreedySolver(BaseSolver):
           rev_visited[next_rev_state] = rev_path
 
           if next_rev_state in fwd_visited:
-            sol = fwd_visited[next_rev_state] + [self._antiaction_map[m] for m in reversed(rev_path)]
+            sol = fwd_visited[next_rev_state] + [Cube.anti_actions[m] for m in reversed(rev_path)]
             return self._verify_solution(target_state, sol)
 
-    best_path = fwd_path + [self._antiaction_map[m] for m in reversed(rev_path)]
+    best_path = fwd_path + [Cube.anti_actions[m] for m in reversed(rev_path)]
     return SolveResult(
       status=SolveStatus.TIMEOUT,
       moves=self.max_steps,

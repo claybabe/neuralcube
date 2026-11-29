@@ -520,16 +520,7 @@ class DatasetBuilder:
         return np.vstack(transformed_list)
 
     def _apply_reversed_antiactions(self, paths: np.ndarray) -> np.ndarray:
-        actions_mat = np.array(Cube.actions, dtype=np.int32)
-        identity = np.arange(actions_mat.shape[1])
-        antiaction_map = np.zeros(18, dtype=np.uint8)
-
-        for i in range(18):
-            for j in range(18):
-                if np.array_equal(actions_mat[j, actions_mat[i]], identity):
-                    antiaction_map[i] = j
-                    break
-
+        antiaction_map = np.array(Cube.anti_actions, dtype=paths.dtype)
         reversed_paths = antiaction_map[np.flip(paths, axis=1)]
         return np.vstack((paths, reversed_paths))
 
