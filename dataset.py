@@ -4,14 +4,112 @@ import os
 import io
 import json
 import zipfile
+import shutil
+import heapq
 import numpy as np
 import torch
 from torch import tensor, float32, from_numpy
 from torch.utils.data import Dataset, DataLoader, Sampler
 from pytorch_lightning import LightningDataModule
 from tqdm import tqdm
-from collections import deque
+from collections import deque, defaultdict
+from multiprocessing import Pool, cpu_count
+
 from cube import Cube
+
+
+# ==============================================================================
+# BINARY CHUNK STORAGE SCHEMA (59 bytes per record)
+# ==============================================================================
+CHUNK_RECORD_DTYPE = np.dtype([
+    ("state", "V54"),
+    ("pen_dist", np.float32),
+    ("raw_dist", np.uint8)
+])
+CHUNK_RECORD_SIZE = CHUNK_RECORD_DTYPE.itemsize
+
+
+# ==============================================================================
+# MODULE-LEVEL WORKER & STREAMING UTILITIES (Multiprocessing Safe)
+# ==============================================================================
+
+def _worker_process_chunk(args: tuple) -> tuple[str, int]:
+    """
+    Top-level worker function for parallel BFS expansion and chunk sorting.
+    Processes a slice of paths into a local dictionary, packs into a structured
+    numpy array, sorts in-place by state bytes, and writes to a binary chunk file.
+    """
+    chunk_id, paths_chunk, off_path_penalty, branch_depth_k, temp_dir = args
+    chunk_path = os.path.join(temp_dir, f"chunk_{chunk_id:05d}.bin")
+
+    local_table = {}  # state_bytes -> (penalized_d, raw_d)
+
+    # Root solved state anchor
+    solved_bytes = bytes(Cube.solved)
+    local_table[solved_bytes] = (0.0, 0)
+
+    for path in paths_chunk:
+        cube = Cube()
+        cube.reset()
+
+        for i, action in enumerate(path, start=1):
+            cube.act(action)
+            state_bytes = bytes(cube.state)
+            raw_d = i
+            pen_d = float(raw_d)
+
+            if state_bytes not in local_table or pen_d < local_table[state_bytes][0]:
+                local_table[state_bytes] = (pen_d, raw_d)
+
+            # Depth-k BFS Branching off-path
+            frontier = deque([(cube.state, raw_d, 0)])
+            while frontier:
+                curr_state, base_raw_d, depth = frontier.popleft()
+                if depth >= branch_depth_k:
+                    continue
+
+                temp_cube = Cube()
+                temp_cube.setState(curr_state)
+
+                for adj in temp_cube.getAdjacent():
+                    adj_bytes = bytes(adj.state)
+                    adj_depth = depth + 1
+                    adj_raw_d = base_raw_d + adj_depth
+                    additive_penalty = min(1.0, adj_depth * off_path_penalty)
+                    adj_pen_d = float(base_raw_d + adj_depth + additive_penalty)
+
+                    if adj_bytes not in local_table or adj_pen_d < local_table[adj_bytes][0]:
+                        local_table[adj_bytes] = (adj_pen_d, adj_raw_d)
+                        frontier.append((adj.state, base_raw_d, adj_depth))
+
+    # Pack into structured contiguous array and sort lexicographically by state bytes
+    num_records = len(local_table)
+    records = np.empty(num_records, dtype=CHUNK_RECORD_DTYPE)
+    for idx, (s_bytes, (pen_d, raw_d)) in enumerate(local_table.items()):
+        records[idx] = (s_bytes, pen_d, raw_d)
+
+    records.sort(order="state")
+    records.tofile(chunk_path)
+
+    del records
+    del local_table
+    return chunk_path, num_records
+
+
+def _stream_chunk_records(filepath: str, buffer_records: int = 8192):
+    """
+    Generator yielding (state_bytes, pen_dist, raw_dist) from a sorted chunk file
+    using buffered binary reads. Memory footprint is bounded by buffer_records * 59 bytes.
+    """
+    bytes_per_read = buffer_records * CHUNK_RECORD_SIZE
+    with open(filepath, "rb") as f:
+        while True:
+            raw_bytes = f.read(bytes_per_read)
+            if not raw_bytes:
+                break
+            batch = np.frombuffer(raw_bytes, dtype=CHUNK_RECORD_DTYPE)
+            for item in batch:
+                yield (item["state"].tobytes(), float(item["pen_dist"]), int(item["raw_dist"]))
 
 
 # ==============================================================================
@@ -33,7 +131,6 @@ class ArchiveProcessor:
         os.makedirs(output_dir, exist_ok=True)
         print(f"=== Processing Raw Archive: {zip_filepath} ===")
 
-        # 1. Read zip file and parse path actions
         paths = []
         with zipfile.ZipFile(zip_filepath, 'r') as zf:
             txt_files = [f for f in zf.namelist() if f.endswith('.txt') and not f.startswith('__MACOSX')]
@@ -53,7 +150,6 @@ class ArchiveProcessor:
         num_paths, path_len = paths_np.shape
         print(f"Parsed {num_paths:,} paths of length {path_len}.")
 
-        # 2. Compute final endpoints per path on CPU via Cube
         endpoints_np = np.zeros((num_paths, 54), dtype=np.uint8)
         for idx in tqdm(range(num_paths), desc="Computing path endpoints"):
             c = Cube()
@@ -61,42 +157,33 @@ class ArchiveProcessor:
                 c.act(act)
             endpoints_np[idx] = c.state.copy()
 
-        # 3. Vectorized GPU Chunked Permutation Order Calculation
         action_perms_gpu = torch.tensor(Cube.actions, device=device, dtype=torch.long)
-
         cycle_lengths = np.zeros(num_paths, dtype=np.int32)
         solved_state = torch.arange(54, device=device, dtype=torch.uint8)
 
-        # Process cycle length detection in memory-friendly chunks
         for start_idx in range(0, num_paths, chunk_size):
             end_idx = min(start_idx + chunk_size, num_paths)
             chunk_paths = torch.tensor(paths_np[start_idx:end_idx], device=device, dtype=torch.long)
             b_size = chunk_paths.shape[0]
 
-            # Compound permutation map for 1 full pass of each path
             curr_perm = torch.arange(54, device=device, dtype=torch.long).unsqueeze(0).repeat(b_size, 1)
             for step in range(path_len):
                 step_actions = chunk_paths[:, step]
                 step_perms = action_perms_gpu[step_actions]
-                # Chain transformations forward
                 curr_perm = curr_perm.gather(1, step_perms)
 
-            # Apply compound permutation repeatedly to solved state until it returns to solved
             states = solved_state.unsqueeze(0).repeat(b_size, 1)
             cycles = torch.zeros(b_size, device=device, dtype=torch.int32)
             active_mask = torch.ones(b_size, device=device, dtype=torch.bool)
 
             while active_mask.any():
                 cycles[active_mask] += 1
-                # Advance active states by compound permutation
                 states[active_mask] = states[active_mask].gather(1, curr_perm[active_mask])
-                
                 is_solved = (states == solved_state.unsqueeze(0)).all(dim=1)
                 active_mask = active_mask & (~is_solved)
 
             cycle_lengths[start_idx:end_idx] = cycles.cpu().numpy()
 
-        # 4. Save Master Memory-Mapped Archive Files
         print("Writing master memory-mapped index to disk...")
         paths_mmap = np.memmap(os.path.join(output_dir, "master_paths.dat"), dtype='uint8', mode='w+', shape=(num_paths, path_len))
         endpoints_mmap = np.memmap(os.path.join(output_dir, "master_endpoints.dat"), dtype='uint8', mode='w+', shape=(num_paths, 54))
@@ -110,7 +197,6 @@ class ArchiveProcessor:
         endpoints_mmap.flush()
         cycles_mmap.flush()
 
-        # Save metadata and index offset tables
         unique_cycles, counts = np.unique(cycle_lengths, return_counts=True)
         meta = {
             "num_paths": num_paths,
@@ -143,10 +229,6 @@ class MasterArchiveReader:
             print(f"  Order {int(c):>3d}: {cnt:>8,} paths")
 
     def get_paths_by_order(self, order_filter: int | list[int] | None = None) -> dict[int, np.ndarray]:
-        """
-        Returns a dictionary mapping order -> np.ndarray of paths.
-        If order_filter is None, returns all available order families.
-        """
         if order_filter is None:
             orders = [int(c) for c in self.meta["cycle_counts"].keys()]
         elif isinstance(order_filter, int):
@@ -165,19 +247,19 @@ class MasterArchiveReader:
         return grouped_paths
 
     def get_paths_by_cycle(self, cycle_length: int) -> np.ndarray:
-        """Backward-compatible helper for single cycle retrieval."""
         indices = np.where(self.cycles == cycle_length)[0]
         return np.array(self.paths[indices])
 
 
 # ==============================================================================
-# 2. DATASET BUILDER (Stratified Order Harvesting & Geodesic Building)
+# 2. DATASET BUILDER (Chunked Map-Reduce with Bounded RAM)
 # ==============================================================================
 
 class DatasetBuilder:
     """
     Pipeline for generating global manifold distances across arbitrary group orders,
     fair quota allocation, two-tier diversity sampling, and train/val stratification.
+    Uses chunked worker multiprocessing and an external k-way merge to strictly bound RAM.
     """
     def __init__(self, archive_dir: str = "master_archive_data"):
         self.reader = MasterArchiveReader(archive_dir)
@@ -197,12 +279,14 @@ class DatasetBuilder:
         branch_depth_k: int = 2,
         target_num_meta_groups: int = 5,
         anchors: list[int] = [0, 1, 2, 3],
+        num_workers: int | None = None,
+        ram_limit_gb: float = 4.0,
+        paths_per_chunk: int | None = None,
         random_seed: int | None = 42
     ):
         os.makedirs(output_dir, exist_ok=True)
         print(f"\n=== Building Dataset in {output_dir} ===")
 
-        # Backward compatibility: map cycle_filter to order_filter if supplied
         if cycle_filter is not None and order_filter is None:
             order_filter = cycle_filter
 
@@ -235,7 +319,6 @@ class DatasetBuilder:
             )
 
             if len(accepted) >= order_quota:
-                # Primary Tier: Enough candidates survived Trie pruning
                 chosen = self._run_seeded_fps(
                     accepted,
                     num_select=order_quota,
@@ -243,10 +326,8 @@ class DatasetBuilder:
                     random_seed=random_seed
                 )
             else:
-                # Fallback Tier: Keep all accepted, harvest deficit from rejected pool
                 deficit = order_quota - len(accepted)
                 print(f"  Order {o:>3d}: Trie yielded {len(accepted)} / {order_quota}. Harvesting {deficit} via seeded FPS from rejected pool.")
-                
                 fallback = self._run_seeded_fps(
                     rejected,
                     num_select=deficit,
@@ -275,75 +356,103 @@ class DatasetBuilder:
         )
         all_expanded_paths = self._apply_reversed_antiactions(transformed_paths)
         all_expanded_paths = np.unique(all_expanded_paths, axis=0)
-        print(f"Total fully expanded unique global paths: {len(all_expanded_paths):,}")
+        num_paths = len(all_expanded_paths)
+        print(f"Total fully expanded unique global paths: {num_paths:,}")
 
-        # 5. Global Distance Table Construction with Endpoint Tracking & BFS
-        print("\nBuilding global manifold distance table and tracking path endpoints...")
-        distance_table, path_endpoints = self._compute_global_distance_table(
-            all_expanded_paths, off_path_penalty=off_path_penalty, branch_depth_k=branch_depth_k
-        )
+        # 5. Compute Path Endpoints and Train/Val Path Partitioning
+        print("\nComputing endpoints and partitioning train/val paths...")
+        path_endpoints = np.zeros((num_paths, 54), dtype=np.uint8)
+        for idx, p in enumerate(tqdm(all_expanded_paths, desc="Path endpoints", unit="path")):
+            c = Cube()
+            for act in p:
+                c.act(act)
+            path_endpoints[idx] = c.state.copy()
 
-        # 6. Train/Val Path-Level Split
         if random_seed is not None:
             np.random.seed(random_seed)
 
-        num_paths = len(all_expanded_paths)
         shuffled_path_indices = np.random.permutation(num_paths)
         split_idx = int(num_paths * train_split)
 
         train_path_indices = set(shuffled_path_indices[:split_idx])
         val_path_indices = set(shuffled_path_indices[split_idx:])
+        print(f"Split {num_paths:,} paths -> Train: {len(train_path_indices):,}, Val: {len(val_path_indices):,}")
 
-        print(f"Split {num_paths:,} expanded paths -> Train Paths: {len(train_path_indices):,}, Val Paths: {len(val_path_indices):,}")
+        # Save training endpoints memory map
+        train_endpoints = path_endpoints[sorted(list(train_path_indices))]
+        ep_path = os.path.join(output_dir, "train_endpoints.dat")
+        ep_mmap = np.memmap(ep_path, dtype='uint8', mode='w+', shape=train_endpoints.shape)
+        ep_mmap[:] = train_endpoints[:]
+        ep_mmap.flush()
 
-        # Extract training endpoints
-        train_endpoints = [path_endpoints[i] for i in sorted(train_path_indices)]
-        train_endpoints_np = np.array(train_endpoints, dtype=np.uint8)
-
-        # 7. Disjoint State Extraction: Remove validation path states from training distance lookup
-        print("Separating global states into disjoint Train and Validation sets...")
+        # Collect validation path state signatures (low RAM: only path states, not BFS expansions)
         val_state_bytes = set()
         for i in val_path_indices:
             for s_bytes in self._get_path_states(all_expanded_paths[i]):
                 val_state_bytes.add(s_bytes)
+        print(f"Validation paths anchor set: {len(val_state_bytes):,} on-path states tracked for disjoint splitting.")
 
-        train_inputs, train_penalized_targets, train_raw_targets = [], [], []
-        val_inputs, val_penalized_targets, val_raw_targets = [], [], []
+        # 6. Map Phase: Chunked Multiprocessing BFS Expansion
+        workers = num_workers or min(cpu_count() or 4, 16)
+        if paths_per_chunk is None:
+            # Calibrate chunk size against ram_limit_gb to keep each worker below memory quota
+            ram_per_worker_mb = (ram_limit_gb * 1024) / max(1, workers)
+            # Estimate ~1 MB per 50 paths (assuming ~1,500 unique BFS states per path)
+            paths_per_chunk = int(np.clip(ram_per_worker_mb * 50, a_min=50, a_max=800))
 
-        for s_bytes, (pen_d, raw_d) in distance_table.items():
-            state_arr = np.frombuffer(s_bytes, dtype='uint8')
-            # Guaranteed anchors in training set
-            if raw_d in anchors:
-                train_inputs.append(state_arr)
-                train_penalized_targets.append(pen_d)
-                train_raw_targets.append(raw_d)
-                val_inputs.append(state_arr)
-                val_penalized_targets.append(pen_d)
-                val_raw_targets.append(raw_d)
-            elif s_bytes in val_state_bytes:
-                val_inputs.append(state_arr)
-                val_penalized_targets.append(pen_d)
-                val_raw_targets.append(raw_d)
-            else:
-                train_inputs.append(state_arr)
-                train_penalized_targets.append(pen_d)
-                train_raw_targets.append(raw_d)
+        temp_chunks_dir = os.path.join(output_dir, "temp_chunks")
+        os.makedirs(temp_chunks_dir, exist_ok=True)
 
-        train_inputs = np.array(train_inputs, dtype=np.uint8)
-        train_penalized_targets = np.array(train_penalized_targets, dtype=np.float32)
-        train_raw_targets = np.array(train_raw_targets, dtype=np.int32)
+        path_batches = [
+            all_expanded_paths[i : i + paths_per_chunk]
+            for i in range(0, num_paths, paths_per_chunk)
+        ]
+        tasks = [
+            (chunk_id, batch, off_path_penalty, branch_depth_k, temp_chunks_dir)
+            for chunk_id, batch in enumerate(path_batches)
+        ]
 
-        val_inputs = np.array(val_inputs, dtype=np.uint8)
-        val_penalized_targets = np.array(val_penalized_targets, dtype=np.float32)
-        val_raw_targets = np.array(val_raw_targets, dtype=np.int32)
+        print("\n" + "=" * 65)
+        print(f"MAP PHASE: {len(tasks)} chunks across {workers} workers (Batch size: {paths_per_chunk} paths)")
+        print(f"Memory Budget: {ram_limit_gb:.1f} GB total (~{ram_limit_gb / workers:.2f} GB/worker)")
+        print("=" * 65)
 
-        print(f"Extracted Dataset Split -> Train States: {len(train_inputs):,}, Val States: {len(val_inputs):,}")
+        with Pool(processes=workers) as pool:
+            results = list(tqdm(
+                pool.imap_unordered(_worker_process_chunk, tasks),
+                total=len(tasks),
+                desc="Map BFS Chunks",
+                unit="chunk"
+            ))
+
+        chunk_files = [r[0] for r in results]
+        total_raw_records = sum(r[1] for r in results)
+        print(f"Map phase completed: {total_raw_records:,} raw records written to {len(chunk_files)} chunk files.")
+
+        # 7. Reduce Phase: Streaming K-Way Merge & Disjoint Split to Disk
+        print("\n" + "=" * 65)
+        print("REDUCE PHASE: Streaming K-way external merge & dataset stratification")
+        print("=" * 65)
+
+        train_dir = os.path.join(output_dir, "train")
+        val_dir = os.path.join(output_dir, "val")
+        os.makedirs(train_dir, exist_ok=True)
+        os.makedirs(val_dir, exist_ok=True)
+
+        train_counts, val_counts, raw_dist_counts = self._stream_merge_to_disk(
+            chunk_files=chunk_files,
+            train_dir=train_dir,
+            val_dir=val_dir,
+            val_state_bytes=val_state_bytes,
+            anchors=set(anchors),
+            total_estimated=total_raw_records
+        )
+
+        # Clean up intermediate chunks
+        shutil.rmtree(temp_chunks_dir, ignore_errors=True)
 
         # 8. Contiguous Smooth Meta-Grouping
         print("\nConstructing Meta-Group Bins for Training Set...")
-        unique_raw, raw_counts = np.unique(train_raw_targets, return_counts=True)
-        raw_dist_counts = {int(d): int(cnt) for d, cnt in zip(unique_raw, raw_counts)}
-
         meta_groups = self._pack_meta_groups(raw_dist_counts, target_num_bins=target_num_meta_groups)
 
         raw_to_group = {}
@@ -351,15 +460,30 @@ class DatasetBuilder:
             for d in group["raw_distances"]:
                 raw_to_group[d] = g_idx
 
-        train_meta_group_ids = np.array([raw_to_group[d] for d in train_raw_targets], dtype=np.int32)
+        # Fast vectorized population of train/meta_groups.dat via lookup table
+        num_classes = int(max(raw_dist_counts.keys())) + 1
+        group_lut = np.zeros(num_classes, dtype=np.int32)
+        for d, g_idx in raw_to_group.items():
+            group_lut[d] = g_idx
 
-        # 9. Compute Effective Class Weights
+        train_raw_mmap = np.memmap(
+            os.path.join(train_dir, "raw_targets.dat"), dtype=np.int32, mode="r", shape=(train_counts,)
+        )
+        train_meta_mmap = np.memmap(
+            os.path.join(train_dir, "meta_groups.dat"), dtype=np.int32, mode="w+", shape=(train_counts,)
+        )
+
+        MAP_CHUNK_SIZE = 1_000_000
+        for start_i in range(0, train_counts, MAP_CHUNK_SIZE):
+            end_i = min(start_i + MAP_CHUNK_SIZE, train_counts)
+            train_meta_mmap[start_i:end_i] = group_lut[train_raw_mmap[start_i:end_i]]
+        train_meta_mmap.flush()
+
+        # 9. Compute Effective Class and Meta-Group Weights
         meta_group_counts = np.array([g["total_count"] for g in meta_groups], dtype=np.float32)
         meta_group_weights = meta_group_counts.sum() / (len(meta_groups) * meta_group_counts)
 
-        num_classes = int(np.max(train_raw_targets)) + 1
         class_weights = np.zeros(num_classes, dtype=np.float32)
-
         for g in meta_groups:
             group_total = float(g["total_count"])
             for d in g["raw_distances"]:
@@ -383,31 +507,17 @@ class DatasetBuilder:
             print(f"  Group {g_idx}: Bins {d_list} -> Total Count: {group['total_count']:>8,} | Weight: {meta_group_weights[g_idx]:.4f}")
         print("=" * 60 + "\n")
 
-        # 10. Export Final Datasets and Endpoints to Memory Maps
-        self._export_subset(
-            os.path.join(output_dir, "train"),
-            train_inputs,
-            train_penalized_targets,
-            train_raw_targets,
-            meta_group_ids=train_meta_group_ids
-        )
+        # 10. Write Metadata Headers
+        with open(os.path.join(train_dir, "metadata.json"), "w") as f:
+            json.dump({"num_samples": train_counts}, f, indent=2)
 
-        self._export_subset(
-            os.path.join(output_dir, "val"),
-            val_inputs,
-            val_penalized_targets,
-            val_raw_targets
-        )
+        with open(os.path.join(val_dir, "metadata.json"), "w") as f:
+            json.dump({"num_samples": val_counts}, f, indent=2)
 
-        endpoints_path = os.path.join(output_dir, "train_endpoints.dat")
-        ep_mmap = np.memmap(endpoints_path, dtype='uint8', mode='w+', shape=train_endpoints_np.shape)
-        ep_mmap[:] = train_endpoints_np[:]
-        ep_mmap.flush()
-
-        meta_export = {
-            "num_train_samples": len(train_inputs),
-            "num_val_samples": len(val_inputs),
-            "num_train_endpoints": len(train_endpoints_np),
+        dataset_meta = {
+            "num_train_samples": train_counts,
+            "num_val_samples": val_counts,
+            "num_train_endpoints": len(train_endpoints),
             "raw_distance_counts": raw_dist_counts,
             "meta_groups": meta_groups,
             "meta_group_weights": meta_group_weights.tolist(),
@@ -415,17 +525,132 @@ class DatasetBuilder:
             "num_classes": num_classes
         }
         with open(os.path.join(output_dir, "dataset_meta.json"), "w") as f:
-            json.dump(meta_export, f, indent=2)
+            json.dump(dataset_meta, f, indent=2)
 
-        print(f"=== Refactored Dataset Pipeline Completed Successfully ===\n")
+        print(f"=== Dataset Pipeline Completed: {train_counts:,} Train | {val_counts:,} Val ===\n")
+
+    def _stream_merge_to_disk(
+        self,
+        chunk_files: list[str],
+        train_dir: str,
+        val_dir: str,
+        val_state_bytes: set[bytes],
+        anchors: set[int],
+        total_estimated: int,
+        write_buffer_size: int = 16384
+    ) -> tuple[int, int, dict[int, int]]:
+        """
+        Streams across chunk files via heapq.merge, resolves collisions by keeping min(pen_dist),
+        routes states to train/val, and flushes batch blocks directly to disk without keeping
+        the full dataset in RAM.
+        """
+        streams = [_stream_chunk_records(path) for path in chunk_files]
+        merged_stream = heapq.merge(*streams, key=lambda rec: rec[0])
+
+        f_tr_in = open(os.path.join(train_dir, "inputs.dat"), "wb")
+        f_tr_tgt = open(os.path.join(train_dir, "targets.dat"), "wb")
+        f_tr_raw = open(os.path.join(train_dir, "raw_targets.dat"), "wb")
+
+        f_va_in = open(os.path.join(val_dir, "inputs.dat"), "wb")
+        f_va_tgt = open(os.path.join(val_dir, "targets.dat"), "wb")
+        f_va_raw = open(os.path.join(val_dir, "raw_targets.dat"), "wb")
+
+        # Static pre-allocated batch buffers
+        tr_in_buf = np.empty((write_buffer_size, 54), dtype=np.uint8)
+        tr_tgt_buf = np.empty(write_buffer_size, dtype=np.float32)
+        tr_raw_buf = np.empty(write_buffer_size, dtype=np.int32)
+        tr_ptr = 0
+
+        va_in_buf = np.empty((write_buffer_size, 54), dtype=np.uint8)
+        va_tgt_buf = np.empty(write_buffer_size, dtype=np.float32)
+        va_raw_buf = np.empty(write_buffer_size, dtype=np.int32)
+        va_ptr = 0
+
+        train_total = 0
+        val_total = 0
+        raw_dist_counts = defaultdict(int)
+
+        current_state = None
+        best_pen_d = None
+        best_raw_d = None
+
+        pbar = tqdm(total=total_estimated, desc="Reduce & Stream Merge", unit="records")
+
+        def emit_record(s_bytes, pen_d, raw_d):
+            nonlocal tr_ptr, va_ptr, train_total, val_total
+            state_arr = np.frombuffer(s_bytes, dtype=np.uint8)
+
+            is_anchor = (raw_d in anchors)
+            is_val = (s_bytes in val_state_bytes)
+
+            # Route to Train
+            if is_anchor or not is_val:
+                tr_in_buf[tr_ptr] = state_arr
+                tr_tgt_buf[tr_ptr] = pen_d
+                tr_raw_buf[tr_ptr] = raw_d
+                tr_ptr += 1
+                train_total += 1
+                raw_dist_counts[raw_d] += 1
+
+                if tr_ptr >= write_buffer_size:
+                    tr_in_buf.tofile(f_tr_in)
+                    tr_tgt_buf.tofile(f_tr_tgt)
+                    tr_raw_buf.tofile(f_tr_raw)
+                    tr_ptr = 0
+
+            # Route to Val
+            if is_anchor or is_val:
+                va_in_buf[va_ptr] = state_arr
+                va_tgt_buf[va_ptr] = pen_d
+                va_raw_buf[va_ptr] = raw_d
+                va_ptr += 1
+                val_total += 1
+
+                if va_ptr >= write_buffer_size:
+                    va_in_buf.tofile(f_va_in)
+                    va_tgt_buf.tofile(f_va_tgt)
+                    va_raw_buf.tofile(f_va_raw)
+                    va_ptr = 0
+
+        for state_bytes, pen_d, raw_d in merged_stream:
+            pbar.update(1)
+            if state_bytes != current_state:
+                if current_state is not None:
+                    emit_record(current_state, best_pen_d, best_raw_d)
+                current_state = state_bytes
+                best_pen_d = pen_d
+                best_raw_d = raw_d
+            else:
+                if pen_d < best_pen_d:
+                    best_pen_d = pen_d
+                    best_raw_d = raw_d
+
+        if current_state is not None:
+            emit_record(current_state, best_pen_d, best_raw_d)
+
+        # Flush remaining buffer remnants
+        if tr_ptr > 0:
+            tr_in_buf[:tr_ptr].tofile(f_tr_in)
+            tr_tgt_buf[:tr_ptr].tofile(f_tr_tgt)
+            tr_raw_buf[:tr_ptr].tofile(f_tr_raw)
+
+        if va_ptr > 0:
+            va_in_buf[:va_ptr].tofile(f_va_in)
+            va_tgt_buf[:va_ptr].tofile(f_va_tgt)
+            va_raw_buf[:va_ptr].tofile(f_va_raw)
+
+        f_tr_in.close()
+        f_tr_tgt.close()
+        f_tr_raw.close()
+        f_va_in.close()
+        f_va_tgt.close()
+        f_va_raw.close()
+        pbar.close()
+
+        return train_total, val_total, dict(raw_dist_counts)
 
     def _allocate_quotas(self, has: dict[int, int], want: int) -> dict[int, int]:
-        """
-        Max-min fair quota allocation prioritizing scarce order families first.
-        Uses ceiling division so integer remainders naturally land on smaller pools.
-        """
         target = min(want, sum(has.values()))
-        # Sort ascending by availability: scarcest orders evaluated first
         sorted_items = sorted(has.items(), key=lambda x: x[1])
         counts = {k: 0 for k in has}
 
@@ -434,7 +659,6 @@ class DatasetBuilder:
             if remaining_budget <= 0:
                 break
             remaining_families = len(sorted_items) - i
-            # Ceiling division: (num + den - 1) // den
             fair_share = (remaining_budget + remaining_families - 1) // remaining_families
             take = min(available, fair_share)
             counts[k] = take
@@ -448,7 +672,6 @@ class DatasetBuilder:
         max_shared_prefix: int,
         max_paths_per_prefix: int = 1,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Partitions candidate paths into accepted and rejected arrays based on shared prefixes."""
         prefix_counts = {}
         accepted_indices = []
         rejected_indices = []
@@ -474,7 +697,6 @@ class DatasetBuilder:
         prefix_decay: float = 0.85,
         random_seed: int | None = 42
     ) -> np.ndarray:
-        """Runs Farthest Point Sampling, optionally conditioned on already accepted seed paths."""
         num_candidates, path_length = candidates.shape
         if num_candidates == 0 or num_select <= 0:
             return np.empty((0, path_length), dtype=candidates.dtype)
@@ -482,7 +704,6 @@ class DatasetBuilder:
         num_select = min(num_select, num_candidates)
         weights = (prefix_decay ** np.arange(path_length, dtype=np.float32))
 
-        # Condition distance search against initial seed pool if provided
         if initial_seeds is not None and len(initial_seeds) > 0:
             min_distances = np.full(num_candidates, np.inf, dtype=np.float32)
             for seed in initial_seeds:
@@ -533,53 +754,6 @@ class DatasetBuilder:
             states.append(bytes(cube.state))
         return states
 
-    def _compute_global_distance_table(
-        self, paths: np.ndarray, off_path_penalty: float, branch_depth_k: int
-    ) -> tuple[dict, list]:
-        distance_table = {}
-        path_endpoints = []
-
-        solved_cube = Cube()
-        distance_table[bytes(solved_cube.state)] = (0.0, 0)
-
-        for path_idx, path in enumerate(tqdm(paths, desc="Global BFS Distance Thickening", unit="path")):
-            cube = Cube()
-            cube.reset()
-
-            for i, action in enumerate(path, start=1):
-                cube.act(action)
-                state_bytes = bytes(cube.state)
-                raw_d = i
-                penalized_d = float(raw_d)
-
-                if state_bytes not in distance_table or penalized_d < distance_table[state_bytes][0]:
-                    distance_table[state_bytes] = (penalized_d, raw_d)
-
-                # Depth-k BFS Branching off-path
-                frontier = deque([(cube.state, raw_d, 0)])
-                while frontier:
-                    curr_state, base_raw_d, depth = frontier.popleft()
-                    if depth >= branch_depth_k:
-                        continue
-
-                    temp_cube = Cube()
-                    temp_cube.setState(curr_state)
-
-                    for adj in temp_cube.getAdjacent():
-                        adj_bytes = bytes(adj.state)
-                        adj_depth = depth + 1
-                        adj_raw_d = base_raw_d + adj_depth
-                        additive_penalty = min(1.0, adj_depth * off_path_penalty)
-                        adj_penalized_d = base_raw_d + adj_depth + additive_penalty
-
-                        if adj_bytes not in distance_table or adj_penalized_d < distance_table[adj_bytes][0]:
-                            distance_table[adj_bytes] = (adj_penalized_d, adj_raw_d)
-                            frontier.append((adj.state, base_raw_d, adj_depth))
-
-            path_endpoints.append(cube.state.copy())
-
-        return distance_table, path_endpoints
-
     def _pack_meta_groups(self, raw_counts: dict[int, int], target_num_bins: int) -> list[dict]:
         sorted_distances = sorted(raw_counts.keys())
         chunks = np.array_split(sorted_distances, target_num_bins)
@@ -596,38 +770,6 @@ class DatasetBuilder:
             })
 
         return bins
-
-    def _export_subset(
-        self,
-        subset_dir: str,
-        inputs: np.ndarray,
-        penalized_targets: np.ndarray,
-        raw_targets: np.ndarray,
-        meta_group_ids: np.ndarray | None = None
-    ):
-        os.makedirs(subset_dir, exist_ok=True)
-        num_samples = len(inputs)
-
-        inputs_mmap = np.memmap(os.path.join(subset_dir, "inputs.dat"), dtype='uint8', mode='w+', shape=(num_samples, 54))
-        penalized_mmap = np.memmap(os.path.join(subset_dir, "targets.dat"), dtype='float32', mode='w+', shape=(num_samples,))
-        raw_mmap = np.memmap(os.path.join(subset_dir, "raw_targets.dat"), dtype='int32', mode='w+', shape=(num_samples,))
-
-        inputs_mmap[:] = inputs[:]
-        penalized_mmap[:] = penalized_targets[:]
-        raw_mmap[:] = raw_targets[:]
-
-        inputs_mmap.flush()
-        penalized_mmap.flush()
-        raw_mmap.flush()
-
-        if meta_group_ids is not None:
-            group_mmap = np.memmap(os.path.join(subset_dir, "meta_groups.dat"), dtype='int32', mode='w+', shape=(num_samples,))
-            group_mmap[:] = meta_group_ids[:]
-            group_mmap.flush()
-
-        meta = {"num_samples": num_samples}
-        with open(os.path.join(subset_dir, "metadata.json"), "w") as f:
-            json.dump(meta, f, indent=2)
 
 
 # ==============================================================================
@@ -892,36 +1034,46 @@ if __name__ == "__main__":
         off_path_penalty=0.1,
         branch_depth_k=2,
         target_num_meta_groups=5,
+        num_workers=4,            # Explicit process count (defaults to min(cores, 16))
+        ram_limit_gb=4.0,         # Caps active generation RAM strictly under budget
+        paths_per_chunk=None,     # Auto-calibrated against ram_limit_gb if None
         random_seed=42
     )
 
-    # Step 3: Test Stratified DataModule & Batching
+    # Step 3: Fast Zero-Worker Verification (Direct Mmap Inspection)
     dm = RubikDataModule(
         data_dir=DATASET_DIR,
         input_type="onehot",
         target_type="onehot",
         batch_size=768,
-        num_workers=4,
+        num_workers=0,
         num_classes=23,
         enable_online_rotations=False
     )
     dm.setup()
 
-    train_loader = dm.train_dataloader()
-    val_loader = dm.val_dataloader()
+    print(f"Train dataset size: {len(dm.train_ds):,} states")
+    print(f"Val dataset size:   {len(dm.val_ds):,} states")
 
-    print(f"Train dataset size: {len(train_loader.dataset)} | Batches: {len(train_loader)}")
-    print(f"Val dataset size:   {len(val_loader.dataset)}   | Batches: {len(val_loader)}")
-    x_batch, y_batch = next(iter(train_loader))
+    # Pull single records directly from mmap (zero RAM overhead)
+    x_tr, y_tr = dm.train_ds[13]
+    x_va, y_val = dm.val_ds[13]
 
-    print(f"Sample Stratified Batch Inputs Shape:  {x_batch.shape}")
-    print(f"Sample Stratified Batch Targets Shape: {y_batch.shape}")
-    
-    x = x_batch[0]
-    y = y_batch[0]
-    print(f"\n\n{x}\n\n{y}")
+    print(f"\n--- Train Sample [13] ---")
+    print(f"Input Tensor Shape:  {x_tr.shape} (Expected: {dm.input_dim})")
+    print(f"Input Value:\n{x_tr}")
+    print(f"Target Tensor Shape: {y_tr.shape}")
+    print(f"Target Value:\n{y_tr}")
+
+    print(f"\n--- Val Sample [13] ---")
+    print(f"Input Tensor Shape:  {x_va.shape}")
+    print(f"Target Tensor Shape: {y_val.shape}")
+
     if dm.class_weights is not None:
-        print(f"Class Weights Loaded (Shape {dm.class_weights.shape}):\n{dm.class_weights}...")
-    print(f"input dimension:{dm.input_dim}\nfeature dimension:{dm.feat_dim} ")
-    
-    del train_loader, val_loader, dm, builder, reader
+        print(f"\nClass Weights Loaded (Shape {dm.class_weights.shape}):")
+        print(dm.class_weights)
+
+    print(f"\nInput Dimension:   {dm.input_dim}")
+    print(f"Feature Dimension: {dm.feat_dim}")
+
+    del dm, builder, reader

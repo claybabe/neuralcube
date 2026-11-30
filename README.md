@@ -205,11 +205,22 @@ We are deeply grateful to Tomas Rokicki and the Cube20 team for making these fun
     Total stratified seed paths selected: 10
     Total fully expanded unique global paths: 960
 
-    Building global manifold distance table and tracking path endpoints...
-    Global BFS Distance Thickening: 100%|█████| 960/960 [00:15<00:00, 63.49path/s]
-    Split 960 expanded paths -> Train Paths: 864, Val Paths: 96
-    Separating global states into disjoint Train and Validation sets...
-    Extracted Dataset Split -> Train States: 3,249,789, Val States: 5,121
+    Computing endpoints and partitioning train/val paths...
+    Path endpoints: 100%|██████████████████████| 960/960 [00:00<00:00, 15444.43path/s]
+    Split 960 paths -> Train: 864, Val: 96
+    Validation paths anchor set: 1,805 on-path states tracked for disjoint splitting.
+
+    =================================================================
+    MAP PHASE: 2 chunks across 4 workers (Batch size: 800 paths)
+    Memory Budget: 4.0 GB total (~1.00 GB/worker)
+    =================================================================
+    Map BFS Chunks: 100%|████████████████████████████| 2/2 [00:25<00:00, 12.75s/chunk]
+    Map phase completed: 3,266,146 raw records written to 2 chunk files.
+
+    =================================================================
+    REDUCE PHASE: Streaming K-way external merge & dataset stratification
+    =================================================================
+    Reduce & Stream Merge: 100%|███| 3266146/3266146 [00:13<00:00, 242191.02records/s]
 
     Constructing Meta-Group Bins for Training Set...
 
@@ -221,7 +232,7 @@ We are deeply grateful to Tomas Rokicki and the Cube20 team for making these fun
       Distance  3:    3,240 samples
       Distance  4:   40,717 samples
       Distance  5:  157,044 samples
-      Distance  6:  177,672 samples
+      Distance  6:  177,696 samples
       Distance  7:  183,378 samples
       Distance  8:  187,920 samples
       Distance  9:  183,072 samples
@@ -240,45 +251,52 @@ We are deeply grateful to Tomas Rokicki and the Cube20 team for making these fun
       Distance 22:  110,376 samples
 
     META-GROUPS DISTANCE BINS & GROUP COUNTS:
-      Group 0: Bins [0, 1, 2, 3, 4] -> Total Count:   44,219 | Weight: 14.6986
-      Group 1: Bins [5, 6, 7, 8, 9] -> Total Count:  889,086 | Weight: 0.7310
+      Group 0: Bins [0, 1, 2, 3, 4] -> Total Count:   44,219 | Weight: 14.6987
+      Group 1: Bins [5, 6, 7, 8, 9] -> Total Count:  889,110 | Weight: 0.7310
       Group 2: Bins [10, 11, 12, 13, 14] -> Total Count:  941,280 | Weight: 0.6905
       Group 3: Bins [15, 16, 17, 18] -> Total Count:  746,112 | Weight: 0.8711
       Group 4: Bins [19, 20, 21, 22] -> Total Count:  629,092 | Weight: 1.0332
     ============================================================
 
-    === Refactored Dataset Pipeline Completed Successfully ===
+    === Dataset Pipeline Completed: 3,249,813 Train | 5,121 Val ===
 
-    Train dataset size: 3249789 | Batches: 4231
-    Val dataset size:   5121   | Batches: 7
-    Sample Stratified Batch Inputs Shape:  torch.Size([768, 324])
-    Sample Stratified Batch Targets Shape: torch.Size([768, 23])
+    Train dataset size: 3,249,813 states
+    Val dataset size:   5,121 states
 
-
-    tensor([0., 0., 1., 0., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 0., 1.,
-            0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0.,
-            0., 0., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0.,
-            1., 0., 0., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0.,
-            0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0.,
-            0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 1., 0., 0., 0., 0., 0.,
-            0., 1., 0., 0., 0., 0., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.,
+    --- Train Sample [13] ---
+    Input Tensor Shape:  torch.Size([324]) (Expected: 324)
+    Input Value:
+    tensor([1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0.,
+            1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0.,
+            1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0.,
+            0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0.,
+            0., 0., 0., 0., 1., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0.,
+            0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1.,
+            0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0.,
             0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 0., 0., 1.,
-            0., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 0., 0.,
+            0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0.,
+            0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0.,
+            0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0.,
+            0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0.,
             0., 0., 1., 0., 0., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0.,
-            0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 1., 0.,
-            0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 0., 1., 0., 0., 0.,
-            0., 0., 0., 0., 0., 1., 1., 0., 0., 0., 0., 0., 0., 0., 0., 1., 0., 0.,
-            0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 1., 0., 0., 0., 0.,
-            0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 0., 0., 1., 0., 0.,
-            1., 0., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 0., 0., 1., 0.,
-            0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 1., 0., 0., 1., 0., 0., 0.,
-            0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 1., 0., 0., 1., 0., 0., 0., 0.])
-
-    tensor([0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0.,
+            0., 0., 1., 0., 0., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0.,
+            0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 0., 0., 1., 0.,
+            0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1.,
+            0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1.,
+            0., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 0., 0., 1.])
+    Target Tensor Shape: torch.Size([23])
+    Target Value:
+    tensor([0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.,
             0., 0., 0., 0., 0.])
+
+    --- Val Sample [13] ---
+    Input Tensor Shape:  torch.Size([324])
+    Target Tensor Shape: torch.Size([23])
+
     Class Weights Loaded (Shape torch.Size([23])):
-    tensor([4.7551, 4.7551, 3.2073, 0.8783, 0.2478, 0.5657, 0.5319, 0.5235, 0.5172,
+    tensor([4.7551, 4.7551, 3.2073, 0.8783, 0.2478, 0.5657, 0.5318, 0.5235, 0.5172,
             0.5240, 0.5292, 0.5366, 0.5292, 0.5341, 0.5292, 0.4777, 0.4712, 0.4800,
-            0.4733, 0.4388, 0.4379, 0.4893, 0.5676])...
-    input dimension:324
-    feature dimension:6
+            0.4733, 0.4388, 0.4379, 0.4893, 0.5676])
+
+    Input Dimension:   324
+    Feature Dimension: 6
