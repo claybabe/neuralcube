@@ -564,10 +564,10 @@ if __name__ == "__main__":
     builder = DatasetBuilder(MASTER_DIR)
     builder.build_dataset(
       output_dir=run_dir,
-      cycle_filter=2,
-      num_select=16,
+      order_filter=None,
+      num_select=640,
       max_shared_prefix=3,
-      shift_offsets=list(range(20)),
+      shift_offsets=[0],
       transform_indices=list(range(48)),
       off_path_penalty=0.1,
       branch_depth_k=2,
@@ -575,7 +575,7 @@ if __name__ == "__main__":
     )
 
 
-    train_batch_size = 768
+    train_batch_size = 4096
     with open(os.path.join(run_dir, "dataset_meta.json"), "r") as f:
         meta = json.load(f)
     num_classes = meta["num_classes"]

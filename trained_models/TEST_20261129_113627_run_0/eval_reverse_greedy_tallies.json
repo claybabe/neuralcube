@@ -1,0 +1,21 @@
+{
+  "solver": "ReverseGreedySolver",
+  "budget": 42,
+  "deduplicated": true,
+  "total": 51879,
+  "solved": 47360,
+  "dead": 0,
+  "timeout": 4519,
+  "solve_rate": 0.9128934636365389,
+  "move_distribution": {
+    "20": 39321,
+    "21": 4940,
+    "22": 2629,
+    "23": 339,
+    "24": 107,
+    "25": 21,
+    "26": 1,
+    "27": 1,
+    "28": 1
+  }
+}
