@@ -94,6 +94,14 @@ class RubikDistancePredictor(LightningModule):
       num_classes=21,
       class_weights=None,
       grad_clip=0.5,
+      # Metric Smoothness Parameters (Optional Regularizer)
+      enable_smoothing=False,
+      smoothing_endpoints_path=None,
+      smooth_delay_epochs=15,
+      smooth_ramp_end_epoch=60,
+      smooth_target_ratio_pct=0.05,
+      smooth_depth_sigma=5.0,
+      smooth_max_depth=20,
   ):
     super().__init__()
     self.save_hyperparameters()
@@ -138,6 +146,15 @@ class RubikDistancePredictor(LightningModule):
         ramp_end_epoch=self.hparams.gamma_ramp_end_epoch,
     )
 
+    # Initialize dynamic smoothness scheduler
+    self.smoothing_schedule = AdaptiveSigmoidalConsistencySchedule(
+        consistency_delay_epochs=self.hparams.smooth_delay_epochs,
+        ramp_end_epoch=self.hparams.smooth_ramp_end_epoch,
+        target_ratio_pct=self.hparams.smooth_target_ratio_pct,
+        ema_epoch_fraction=self.hparams.ema_epoch_fraction,
+        steps_per_epoch=self.steps_per_epoch,
+    )
+
     self.network = Sequential(
       Linear(self.pair_dim, self.hparams.hidden_dim), ReLU(),
       Linear(self.hparams.hidden_dim, self.hparams.hidden_dim // 2), ReLU(),
@@ -152,6 +169,10 @@ class RubikDistancePredictor(LightningModule):
     self.register_buffer('triu_row', triu_row)
     self.register_buffer('triu_col', triu_col)
 
+    # Action permutations (18, 54) for in-VRAM random walks
+    action_perms = torch.tensor(Cube.actions, dtype=torch.long)
+    self.register_buffer('action_perms', action_perms)
+
     # Prepare 24 permutations and precompute induced permutations on the 1431 upper-triangle pairs
     rotation_perms = torch.tensor(Cube.rotations, dtype=torch.long)
     self.register_buffer('rotation_perms', rotation_perms)
@@ -163,7 +184,21 @@ class RubikDistancePredictor(LightningModule):
     pair_rotation_perms = pair_idx_matrix[rotation_perms[:, triu_row], rotation_perms[:, triu_col]]
     self.register_buffer('pair_rotation_perms', pair_rotation_perms)
 
-    # Pre-register class distance indices for validation EV calculation
+    # Feature representation lookup table on GPU (onehot or orthogonal)
+    if self.hparams.feat_dim == 3:
+      self.register_buffer('color_lookup', torch.tensor(Cube.orthogonal_map, dtype=torch.float32))
+    else:
+      self.register_buffer('color_lookup', torch.eye(6, dtype=torch.float32))
+
+    # Smoothing Endpoint Pool in VRAM (persistent=False prevents checkpoint bloat)
+    if self.hparams.enable_smoothing and self.hparams.smoothing_endpoints_path and os.path.exists(self.hparams.smoothing_endpoints_path):
+      raw_pool = np.fromfile(self.hparams.smoothing_endpoints_path, dtype=np.uint8).reshape(-1, 54)
+      self.register_buffer('endpoint_pool', torch.from_numpy(raw_pool), persistent=False)
+      print(f"Loaded {len(raw_pool):,} smoothing endpoints directly into model buffer.")
+    else:
+      self.register_buffer('endpoint_pool', None, persistent=False)
+
+    # Pre-register class distance indices for EV calculations
     self.register_buffer('eval_distances', torch.arange(self.hparams.num_classes, dtype=torch.float32))
 
   def _compute_upper_gram(self, x):
@@ -179,7 +214,6 @@ class RubikDistancePredictor(LightningModule):
     """Computes upper-triangular Gram features once per state, then permutes pairs across rotations."""
     x_pairs = self._compute_upper_gram(x)
     
-    # Choose subset of K rotations if specified, otherwise use all 24
     if k_sub is not None and k_sub < 24:
       rand_indices = torch.randperm(24, device=x.device)[:k_sub]
       selected_pair_perms = self.pair_rotation_perms[rand_indices]
@@ -199,13 +233,81 @@ class RubikDistancePredictor(LightningModule):
     current_epoch = self.global_step / self.steps_per_epoch
     return self.gamma_schedule.get_value(current_epoch)
 
+  def _get_current_smoothing_weight(self):
+    current_epoch = self.global_step / self.steps_per_epoch
+    return self.smoothing_schedule.get_weight(current_epoch)
+
+  def _states_to_features(self, states):
+    """Converts (B, 54) uint8 state sticker indices to (B, input_dim) float feature tensors."""
+    colors = (states // 9).long()
+    features = self.color_lookup[colors]
+    return features.view(states.size(0), -1)
+
+  @torch.no_grad()
+  def _sample_perturbed_pairs(self, batch_size, device):
+    """Samples base endpoints, rolls out random twists, generates 1-turn neighbors, and applies coupled rotation."""
+    num_pool = self.endpoint_pool.size(0)
+    rand_pool_indices = torch.randint(0, num_pool, (batch_size,), device=device)
+    states = self.endpoint_pool[rand_pool_indices].clone().long()
+
+    # Half-normal twist depths biased toward k=2 boundary
+    depths = torch.clamp(
+        (torch.randn(batch_size, device=device).abs() * self.hparams.smooth_depth_sigma).long(),
+        0,
+        self.hparams.smooth_max_depth
+    )
+    max_depth = int(depths.max().item())
+
+    for step in range(max_depth):
+      active_mask = (depths > step).unsqueeze(-1)
+      rand_actions = torch.randint(0, 18, (batch_size,), device=device)
+      step_perms = self.action_perms[rand_actions]
+      next_states = torch.gather(states, 1, step_perms)
+      states = torch.where(active_mask, next_states, states)
+
+    # 1-turn adjacent neighbor
+    adj_actions = torch.randint(0, 18, (batch_size,), device=device)
+    adj_perms = self.action_perms[adj_actions]
+    adj_states = torch.gather(states, 1, adj_perms)
+
+    # Coupled Whole-Cube Rotation (sample 1 rotation per item, applied identically to both)
+    rand_rot = torch.randint(0, 24, (batch_size,), device=device)
+    rot_perms = self.rotation_perms[rand_rot]
+
+    states_rot = torch.gather(states, 1, rot_perms)
+    adj_states_rot = torch.gather(adj_states, 1, rot_perms)
+
+    return states_rot.to(torch.uint8), adj_states_rot.to(torch.uint8)
+
+  def _compute_metric_smoothness_loss(self, batch_size):
+    """Evaluates one-sided Lipschitz drop across random Cayley graph edges."""
+    states_rot, adj_states_rot = self._sample_perturbed_pairs(batch_size, self.device)
+
+    x_base = self._states_to_features(states_rot)
+    x_adj = self._states_to_features(adj_states_rot)
+
+    # Stack to evaluate both in a single contiguous forward pass
+    x_combined = torch.cat([x_base, x_adj], dim=0)
+    gram_combined = self._compute_upper_gram(x_combined)
+    logits_combined = self.network(gram_combined)
+    probs_combined = fixed_softmax(logits_combined, dim=-1)
+
+    probs_base, probs_adj = probs_combined.chunk(2, dim=0)
+
+    h_base = (probs_base * self.eval_distances).sum(dim=-1)
+    h_adj = (probs_adj * self.eval_distances).sum(dim=-1)
+
+    # Metric condition: stepping 1 move can drop distance by at most 1.0
+    drop = h_base - h_adj
+    loss_smooth = torch.relu(drop - 1.0).pow(2).mean()
+    return loss_smooth
+
   def forward(self, x, return_aug=False, k_sub=None):
     c_weight = self._get_current_consistency_weight()
 
     if x.dim() == 1:
-        x = x.unsqueeze(0)
+      x = x.unsqueeze(0)
 
-    # Training logic uses subset of K rotations
     if self.training or return_aug:
       x_all, num_rotations = self._apply_rotations(x, k_sub=k_sub)
       logits_all = self.network(x_all)
@@ -213,7 +315,6 @@ class RubikDistancePredictor(LightningModule):
         return logits_all.view(-1, num_rotations, self.hparams.num_classes)
       return logits_all
 
-    # Inference/Validation logic with full 24-rotation consensus
     with torch.no_grad():
       if not self.hparams.augment or c_weight == 0.0:
         x_pairs = self._compute_upper_gram(x)
@@ -224,7 +325,7 @@ class RubikDistancePredictor(LightningModule):
       chunk_size = 128
       for i in range(0, x.size(0), chunk_size):
         x_chunk = x[i : i + chunk_size]
-        x_all, _ = self._apply_rotations(x_chunk, k_sub=None) # Full 24 rotations
+        x_all, _ = self._apply_rotations(x_chunk, k_sub=None)
         logits_all = self.network(x_all)
         logits_reshaped = logits_all.view(-1, 24, self.hparams.num_classes)
         avg_probs = fixed_softmax(logits_reshaped, dim=-1).mean(dim=1)
@@ -236,19 +337,21 @@ class RubikDistancePredictor(LightningModule):
     x, y = batch
     c_weight = self._get_current_consistency_weight()
     gamma = self._get_current_gamma()
+    current_epoch = self.global_step / self.steps_per_epoch
 
-    # Convert soft / density / one-hot targets to class indices for CrossEntropy
     if y.dim() > 1:
       y_labels = y.argmax(dim=-1).long()
     else:
       y_labels = y.long()
 
+    # -------------------------------------------------------------------------
+    # 1. Supervised Pass (+ Optional Rotational Consistency)
+    # -------------------------------------------------------------------------
     if self.hparams.augment:
       k_sub = self.hparams.k_rotations
-      logits_aug = self.forward(x, return_aug=True, k_sub=k_sub)          # (B, K, C)
-      log_probs = fixed_log_softmax(logits_aug, dim=-1)                   # (B, K, C)
+      logits_aug = self.forward(x, return_aug=True, k_sub=k_sub)
+      log_probs = fixed_log_softmax(logits_aug, dim=-1)
 
-      # 1. Supervision Loss
       y_expanded = y_labels.unsqueeze(1).expand(-1, k_sub).reshape(-1).long()
       sup_loss = fixed_cross_entropy(
           logits_aug.view(-1, self.hparams.num_classes),
@@ -256,20 +359,18 @@ class RubikDistancePredictor(LightningModule):
           weight=self.loss_weights,
       )
 
-      # 2. Compute Target Log-Probabilities and Blended Target in log space
       with torch.no_grad():
         b_max = log_probs.amax(dim=1, keepdim=True)
         log_centroid = (
             b_max + torch.log1p(torch.expm1(log_probs - b_max).mean(dim=1, keepdim=True))
-        ).squeeze(1)                                                      # (B, C)
+        ).squeeze(1)
         is_t = F.one_hot(y_labels, num_classes=self.hparams.num_classes).bool()
         log_blended = torch.where(
             is_t,
             torch.log1p((1.0 - gamma) * torch.expm1(log_centroid)),
             log_centroid + math.log1p(-gamma),
-        )                                                                 # (B, C)
+        )
 
-      # 3. Flatten tensors to (B * K, C) to ensure correct batchmean KL divergence scaling
       logits_flat = logits_aug.view(-1, self.hparams.num_classes)
       log_probs_flat = log_probs.view(-1, self.hparams.num_classes)
       log_centroid_flat = log_centroid.unsqueeze(1).expand(-1, k_sub, -1).reshape(-1, self.hparams.num_classes)
@@ -278,35 +379,54 @@ class RubikDistancePredictor(LightningModule):
       raw_consistency_loss = fixed_kl_div(logits_flat, log_centroid_flat, log_q=log_probs_flat)
       blended_consistency_loss = fixed_kl_div(logits_flat, log_blended_flat, log_q=log_probs_flat)
 
-      # Record blended loss for EMA calculation
       self.consistency_schedule.record_losses(
           sup_loss=sup_loss.item(), raw_kl_loss=blended_consistency_loss.item()
       )
 
-      # 4. Dynamic Weighting with HARD CAP (Guaranteeing target ratio is never exceeded)
       unclipped_weighted_consistency = c_weight * blended_consistency_loss
       max_allowed_consistency = (sup_loss + 1e-8) * self.hparams.target_ratio_pct
-      
-      weighted_consistency = torch.minimum(
-          unclipped_weighted_consistency, max_allowed_consistency
-      )
-      
+      weighted_consistency = torch.minimum(unclipped_weighted_consistency, max_allowed_consistency)
       loss = sup_loss + weighted_consistency
 
-      # 5. Compute Loss Ratio (%)
-      loss_ratio = (weighted_consistency / (sup_loss + 1e-8)) * 100.0
+      consistency_ratio = (weighted_consistency / (sup_loss + 1e-8)) * 100.0
 
-      # Logging
       self.log('loss/sup_loss', sup_loss, on_step=True, on_epoch=True, prog_bar=False)
       self.log('loss/consistency_loss_raw', raw_consistency_loss, on_step=True, on_epoch=True, prog_bar=False)
       self.log('loss/consistency_loss_blended', blended_consistency_loss, on_step=True, on_epoch=True, prog_bar=False)
       self.log('loss/weighted_consistency', weighted_consistency, on_step=True, on_epoch=True, prog_bar=False)
-      self.log('loss/consistency_ratio_pct', loss_ratio, on_step=True, on_epoch=True, prog_bar=False)
+      self.log('loss/consistency_ratio_pct', consistency_ratio, on_step=True, on_epoch=True, prog_bar=False)
       self.log('params/gamma', gamma, on_step=True, prog_bar=False)
     else:
       x_pairs = self._compute_upper_gram(x)
       logits = self.network(x_pairs)
-      loss = fixed_cross_entropy(logits, y_labels)
+      sup_loss = fixed_cross_entropy(logits, y_labels, weight=self.loss_weights)
+      loss = sup_loss
+      self.log('loss/sup_loss', sup_loss, on_step=True, on_epoch=True, prog_bar=False)
+
+    # -------------------------------------------------------------------------
+    # 2. Metric Smoothness Regularization (Lipschitz Graph Loss)
+    # -------------------------------------------------------------------------
+    if self.hparams.enable_smoothing and self.endpoint_pool is not None:
+      # Bypass forward passes during delay epochs to conserve compute
+      if current_epoch >= self.hparams.smooth_delay_epochs:
+        loss_smooth = self._compute_metric_smoothness_loss(batch_size=x.size(0))
+
+        self.smoothing_schedule.record_losses(
+            sup_loss=sup_loss.item(), raw_kl_loss=loss_smooth.item()
+        )
+
+        s_weight = self._get_current_smoothing_weight()
+        unclipped_weighted_smooth = s_weight * loss_smooth
+        max_allowed_smooth = (sup_loss + 1e-8) * self.hparams.smooth_target_ratio_pct
+        weighted_smooth = torch.minimum(unclipped_weighted_smooth, max_allowed_smooth)
+
+        loss = loss + weighted_smooth
+
+        smooth_ratio = (weighted_smooth / (sup_loss + 1e-8)) * 100.0
+        self.log('loss/smooth_loss_raw', loss_smooth, on_step=True, on_epoch=True, prog_bar=False)
+        self.log('loss/weighted_smooth', weighted_smooth, on_step=True, on_epoch=True, prog_bar=False)
+        self.log('loss/smooth_ratio_pct', smooth_ratio, on_step=True, on_epoch=True, prog_bar=False)
+        self.log('s_weight', s_weight, on_step=True, prog_bar=False)
 
     self.log('train_loss', loss, on_step=True, on_epoch=True, prog_bar=True)
     self.log('c_weight', c_weight, on_step=True, prog_bar=False)
@@ -323,9 +443,7 @@ class RubikDistancePredictor(LightningModule):
       y_scalar = y.float()
     
     probs = self.forward(x)
-    
     val_loss = F.nll_loss(torch.log(probs.clamp(min=torch.finfo(probs.dtype).tiny)), y_long)
-    
     preds = torch.argmax(probs, dim=-1)
     acc = (preds == y_long).float().mean()
     
@@ -339,13 +457,10 @@ class RubikDistancePredictor(LightningModule):
     return val_loss
 
   def configure_optimizers(self):
-    # Initialize AdamW with genuine peak learning rate to fix decoupled weight decay scaling
     optimizer = AdamW(self.parameters(), lr=self.hparams.peak_lr, weight_decay=1e-4)
-
     return {
       'optimizer': optimizer,
       'lr_scheduler': {
-        # Lambda outputs ratio in [0.0, 1.0] relative to peak_lr
         'scheduler': LambdaLR(optimizer, lambda step: self.lr_schedule.get_value(step) / self.hparams.peak_lr),
         'interval': 'step',
         'name': 'lr_scheduler'
@@ -362,19 +477,16 @@ class RubikDistancePredictor(LightningModule):
       total_norm = 0.0
 
     was_clipped = 1.0 if total_norm > self.hparams.grad_clip else 0.0
-    
     self.clipping_history.append(was_clipped)
     if len(self.clipping_history) > self.window_size:
-        self.clipping_history.pop(0)
+      self.clipping_history.pop(0)
     
     clipping_freq = sum(self.clipping_history) / len(self.clipping_history)
-    
     self.log('grad/clipping_frequency', clipping_freq, on_step=True, prog_bar=False)
     self.log('grad/total_norm', total_norm, on_step=True)
 
 
 def load_eval_model(path: str, device: str = "cpu") -> torch.nn.Module:
-  """Loads either a full PyTorch Lightning .ckpt checkpoint or a lightweight .pt payload."""
   if path.endswith(".ckpt"):
     model = RubikDistancePredictor.load_from_checkpoint(
         path, map_location=device, strict=False
@@ -400,7 +512,6 @@ def load_eval_model(path: str, device: str = "cpu") -> torch.nn.Module:
 
 
 class RubikEnsemble:
-  """Ensemble container supporting both full Lightning checkpoints and shrunk PyTorch models."""
   def __init__(self, models_or_paths, device: str = "cpu"):
     self.device = device
     self.models = []
@@ -434,7 +545,6 @@ class RubikEnsemble:
 
 
 class LogarithmicSingleCycleCosineSchedule:
-  """Quarter-wave log-warmup to peak_lr, followed by continuous log-cosine decay to end_lr."""
   def __init__(
       self,
       start_lr: float,
@@ -458,13 +568,11 @@ class LogarithmicSingleCycleCosineSchedule:
   def get_value(self, current_step: int) -> float:
     if current_step < self.warmup_steps:
       progress = current_step / max(1, self.warmup_steps)
-      # Shape the warmup using warmup_power exponent (p)
       progress = progress ** self.warmup_power
       log_lr = self.log_start_lr + (self.log_peak_lr - self.log_start_lr) * math.sin(0.5 * math.pi * progress)
     else:
       progress = (current_step - self.warmup_steps) / self.decay_steps
       progress = min(max(progress, 0.0), 1.0)
-      # Shape the cosine decay using decay_power exponent (q)
       cosine_decay = 0.5 * (1.0 + math.cos(math.pi * progress))
       shaped_decay = cosine_decay ** self.decay_power
       log_lr = self.log_end_lr + (self.log_peak_lr - self.log_end_lr) * shaped_decay
@@ -473,8 +581,6 @@ class LogarithmicSingleCycleCosineSchedule:
 
 
 class AdaptiveSigmoidalConsistencySchedule:
-  """Two-phase consistency scheduler: Centroid Alignment Delay -> Smooth Sigmoidal Ramp."""
-
   def __init__(
       self,
       consistency_delay_epochs=30,
@@ -524,8 +630,8 @@ class AdaptiveSigmoidalConsistencySchedule:
     raw_weight = base_factor * (self.ema_sup / self.ema_kl)
     return raw_weight
 
+
 class LinearScheduledValue:
-  """Schedules a parameter value linearly from start_val to end_val across specified epochs."""
   def __init__(self, start_val: float, end_val: float, delay_epochs: float, ramp_end_epoch: float):
     self.start_val = start_val
     self.end_val = end_val
@@ -544,14 +650,13 @@ class LinearScheduledValue:
 if __name__ == "__main__":  
   import signal
   def manual_skip_handler(signum, frame):
-      raise ValueError("Manual skip signal received.")
+    raise ValueError("Manual skip signal received.")
 
   signal.signal(signal.SIGUSR1, manual_skip_handler)
 
   ARCHIVE_PATH = "assets/htm4.zip"
   MASTER_DIR = "data/master_archive_data"
   
-  # Ensure base archive processing and dataset construction exist
   if not os.path.exists(os.path.join(MASTER_DIR, "master_meta.json")):
     ArchiveProcessor.process_archive(ARCHIVE_PATH, output_dir=MASTER_DIR, chunk_size=50000)
 
@@ -563,21 +668,24 @@ if __name__ == "__main__":
 
     builder = DatasetBuilder(MASTER_DIR)
     builder.build_dataset(
-      output_dir=run_dir,
-      order_filter=None,
-      num_select=640,
-      max_shared_prefix=3,
-      shift_offsets=[0],
-      transform_indices=list(range(48)),
-      off_path_penalty=0.1,
-      branch_depth_k=2,
-      random_seed=None
+        output_dir=run_dir,
+        order_filter=None,
+        num_select=640,
+        max_shared_prefix=3,
+        shift_offsets=[0],
+        transform_indices=list(range(48)),
+        off_path_penalty=0.1,
+        branch_depth_k=2,
+        extra_master_endpoints_ratio=1.0,
+        num_workers=24,
+        ram_limit_gb=64.0,
+        paths_per_chunk=1200,
+        random_seed=None
     )
-
 
     train_batch_size = 4096
     with open(os.path.join(run_dir, "dataset_meta.json"), "r") as f:
-        meta = json.load(f)
+      meta = json.load(f)
     num_classes = meta["num_classes"]
 
     datamodule = RubikDataModule(
@@ -633,22 +741,30 @@ if __name__ == "__main__":
         num_classes=num_classes,
         class_weights=datamodule.class_weights,
         grad_clip=5.0,
+        # Metric Smoothness Configuration:
+        enable_smoothing=True,
+        smoothing_endpoints_path=os.path.join(run_dir, "smoothing_endpoints.dat"),
+        smooth_delay_epochs=15,
+        smooth_ramp_end_epoch=60,
+        smooth_target_ratio_pct=0.05,
+        smooth_depth_sigma=5.0,
+        smooth_max_depth=20,
     )
 
     trainer = Trainer(
-      max_epochs=model.total_epochs,
-      benchmark=True,
-      accelerator="gpu",
-      logger=tb_logger,
-      callbacks=[lr_monitor, checkpoint_callback],
-      precision="16-mixed",
-      gradient_clip_val=model.hparams.grad_clip,
-      val_check_interval=0.5
+        max_epochs=model.total_epochs,
+        benchmark=True,
+        accelerator="gpu",
+        logger=tb_logger,
+        callbacks=[lr_monitor, checkpoint_callback],
+        precision="16-mixed",
+        gradient_clip_val=model.hparams.grad_clip,
+        val_check_interval=0.5
     )
 
     try:
-        trainer.fit(model, datamodule)
+      trainer.fit(model, datamodule)
     except Exception as e:
-        print(f"Skipping Current Run: {e}")
-        empty_cache()
-        continue
+      print(f"Skipping Current Run: {e}")
+      empty_cache()
+      continue

@@ -279,6 +279,7 @@ class DatasetBuilder:
         branch_depth_k: int = 2,
         target_num_meta_groups: int = 5,
         anchors: list[int] = [0, 1, 2, 3],
+        extra_master_endpoints_ratio: float = 1.0,
         num_workers: int | None = None,
         ram_limit_gb: float = 4.0,
         paths_per_chunk: int | None = None,
@@ -385,6 +386,28 @@ class DatasetBuilder:
         ep_mmap[:] = train_endpoints[:]
         ep_mmap.flush()
 
+        # 5b. Construct Smoothing Endpoints Pool (Solved + Train Endpoints + Master Endpoints)
+        print(f"\nConstructing smoothing endpoints pool (multiplier: {extra_master_endpoints_ratio}x)...")
+        solved_state = np.array(Cube.solved, dtype=np.uint8).reshape(1, 54)
+        num_train_ep = len(train_endpoints)
+        num_extra_master = int(num_train_ep * max(0.0, extra_master_endpoints_ratio))
+
+        extra_endpoints_list = []
+        if num_extra_master > 0 and self.reader.num_paths > 0:
+            replace = (num_extra_master > self.reader.num_paths)
+            sampled_master_idxs = np.random.choice(self.reader.num_paths, size=num_extra_master, replace=replace)
+            extra_endpoints = np.array(self.reader.endpoints[sampled_master_idxs], dtype=np.uint8)
+            extra_endpoints_list.append(extra_endpoints)
+
+        all_smoothing_candidates = np.vstack([solved_state, train_endpoints] + extra_endpoints_list)
+        unique_smoothing_pool = np.unique(all_smoothing_candidates, axis=0)
+
+        smooth_ep_path = os.path.join(output_dir, "smoothing_endpoints.dat")
+        smooth_mmap = np.memmap(smooth_ep_path, dtype='uint8', mode='w+', shape=unique_smoothing_pool.shape)
+        smooth_mmap[:] = unique_smoothing_pool[:]
+        smooth_mmap.flush()
+        print(f"Saved {len(unique_smoothing_pool):,} unique smoothing endpoints to {smooth_ep_path} ({unique_smoothing_pool.nbytes / (1024**2):.2f} MB).")
+
         # Collect validation path state signatures (low RAM: only path states, not BFS expansions)
         val_state_bytes = set()
         for i in val_path_indices:
@@ -395,9 +418,7 @@ class DatasetBuilder:
         # 6. Map Phase: Chunked Multiprocessing BFS Expansion
         workers = num_workers or min(cpu_count() or 4, 16)
         if paths_per_chunk is None:
-            # Calibrate chunk size against ram_limit_gb to keep each worker below memory quota
             ram_per_worker_mb = (ram_limit_gb * 1024) / max(1, workers)
-            # Estimate ~1 MB per 50 paths (assuming ~1,500 unique BFS states per path)
             paths_per_chunk = int(np.clip(ram_per_worker_mb * 50, a_min=50, a_max=800))
 
         temp_chunks_dir = os.path.join(output_dir, "temp_chunks")
@@ -448,7 +469,6 @@ class DatasetBuilder:
             total_estimated=total_raw_records
         )
 
-        # Clean up intermediate chunks
         shutil.rmtree(temp_chunks_dir, ignore_errors=True)
 
         # 8. Contiguous Smooth Meta-Grouping
@@ -460,7 +480,6 @@ class DatasetBuilder:
             for d in group["raw_distances"]:
                 raw_to_group[d] = g_idx
 
-        # Fast vectorized population of train/meta_groups.dat via lookup table
         num_classes = int(max(raw_dist_counts.keys())) + 1
         group_lut = np.zeros(num_classes, dtype=np.int32)
         for d, g_idx in raw_to_group.items():
@@ -518,6 +537,7 @@ class DatasetBuilder:
             "num_train_samples": train_counts,
             "num_val_samples": val_counts,
             "num_train_endpoints": len(train_endpoints),
+            "num_smoothing_endpoints": len(unique_smoothing_pool),
             "raw_distance_counts": raw_dist_counts,
             "meta_groups": meta_groups,
             "meta_group_weights": meta_group_weights.tolist(),
@@ -539,11 +559,6 @@ class DatasetBuilder:
         total_estimated: int,
         write_buffer_size: int = 16384
     ) -> tuple[int, int, dict[int, int]]:
-        """
-        Streams across chunk files via heapq.merge, resolves collisions by keeping min(pen_dist),
-        routes states to train/val, and flushes batch blocks directly to disk without keeping
-        the full dataset in RAM.
-        """
         streams = [_stream_chunk_records(path) for path in chunk_files]
         merged_stream = heapq.merge(*streams, key=lambda rec: rec[0])
 
@@ -555,7 +570,6 @@ class DatasetBuilder:
         f_va_tgt = open(os.path.join(val_dir, "targets.dat"), "wb")
         f_va_raw = open(os.path.join(val_dir, "raw_targets.dat"), "wb")
 
-        # Static pre-allocated batch buffers
         tr_in_buf = np.empty((write_buffer_size, 54), dtype=np.uint8)
         tr_tgt_buf = np.empty(write_buffer_size, dtype=np.float32)
         tr_raw_buf = np.empty(write_buffer_size, dtype=np.int32)
@@ -583,7 +597,6 @@ class DatasetBuilder:
             is_anchor = (raw_d in anchors)
             is_val = (s_bytes in val_state_bytes)
 
-            # Route to Train
             if is_anchor or not is_val:
                 tr_in_buf[tr_ptr] = state_arr
                 tr_tgt_buf[tr_ptr] = pen_d
@@ -598,7 +611,6 @@ class DatasetBuilder:
                     tr_raw_buf.tofile(f_tr_raw)
                     tr_ptr = 0
 
-            # Route to Val
             if is_anchor or is_val:
                 va_in_buf[va_ptr] = state_arr
                 va_tgt_buf[va_ptr] = pen_d
@@ -628,7 +640,6 @@ class DatasetBuilder:
         if current_state is not None:
             emit_record(current_state, best_pen_d, best_raw_d)
 
-        # Flush remaining buffer remnants
         if tr_ptr > 0:
             tr_in_buf[:tr_ptr].tofile(f_tr_in)
             tr_tgt_buf[:tr_ptr].tofile(f_tr_tgt)
@@ -1015,32 +1026,30 @@ if __name__ == "__main__":
     MASTER_DIR = "data/master_archive_data"
     DATASET_DIR = "data/precomputed_rubiks_data"
 
-    # Step 1: Pre-process Raw Zip Archive (If not generated)
     if not os.path.exists(os.path.join(MASTER_DIR, "master_meta.json")):
         ArchiveProcessor.process_archive(ARCHIVE_PATH, output_dir=MASTER_DIR, chunk_size=50000)
 
     reader = MasterArchiveReader(MASTER_DIR)
     reader.print_metadata()
 
-    # Step 2: Build Global Distance Dataset with Multi-Order Quotas and Seeded FPS
     builder = DatasetBuilder(MASTER_DIR)
     builder.build_dataset(
         output_dir=DATASET_DIR,
-        order_filter=[21, 3, 2, 63],            # Accepts int, list of orders, or None for all
-        num_select=10,                    # Auto max-min fair allocation across orders
+        order_filter=[21, 3, 2, 63],
+        num_select=10,
         max_shared_prefix=3,
-        shift_offsets=[0],                 # Pure unshifted geodesics (no seam noise)
-        transform_indices=list(range(48)), # Full Oh symmetry group
+        shift_offsets=[0],
+        transform_indices=list(range(48)),
         off_path_penalty=0.1,
         branch_depth_k=2,
         target_num_meta_groups=5,
-        num_workers=4,            # Explicit process count (defaults to min(cores, 16))
-        ram_limit_gb=4.0,         # Caps active generation RAM strictly under budget
-        paths_per_chunk=None,     # Auto-calibrated against ram_limit_gb if None
+        extra_master_endpoints_ratio=1.0,
+        num_workers=4,
+        ram_limit_gb=4.0,
+        paths_per_chunk=None,
         random_seed=42
     )
 
-    # Step 3: Fast Zero-Worker Verification (Direct Mmap Inspection)
     dm = RubikDataModule(
         data_dir=DATASET_DIR,
         input_type="onehot",
@@ -1055,7 +1064,6 @@ if __name__ == "__main__":
     print(f"Train dataset size: {len(dm.train_ds):,} states")
     print(f"Val dataset size:   {len(dm.val_ds):,} states")
 
-    # Pull single records directly from mmap (zero RAM overhead)
     x_tr, y_tr = dm.train_ds[13]
     x_va, y_val = dm.val_ds[13]
 
@@ -1065,15 +1073,8 @@ if __name__ == "__main__":
     print(f"Target Tensor Shape: {y_tr.shape}")
     print(f"Target Value:\n{y_tr}")
 
-    print(f"\n--- Val Sample [13] ---")
-    print(f"Input Tensor Shape:  {x_va.shape}")
-    print(f"Target Tensor Shape: {y_val.shape}")
-
     if dm.class_weights is not None:
         print(f"\nClass Weights Loaded (Shape {dm.class_weights.shape}):")
         print(dm.class_weights)
-
-    print(f"\nInput Dimension:   {dm.input_dim}")
-    print(f"Feature Dimension: {dm.feat_dim}")
 
     del dm, builder, reader

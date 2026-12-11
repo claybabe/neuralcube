@@ -23,8 +23,8 @@ def pygame_loop(queue, stop_event):
   screen_width = display_info.current_w
   screen_height = display_info.current_h
 
-  window_width = int(screen_width) #// 3
-  window_height = int(screen_height) #// 3
+  window_width = int(screen_width) // 3
+  window_height = int(screen_height) // 3
 
   screen = pygame.display.set_mode((window_width, window_height))
   pygame.display.set_caption("Neural Cube")
