@@ -251,6 +251,16 @@ class GeodeConfig:
   policy_target_ratio_pct: float = 0.12
   policy_max_weight: float = 5.0
 
+  enable_policy_kl: bool = True
+  policy_kl_delay_epochs: float = 20.0
+  policy_kl_ramp_end_epoch: float = 50.0
+  policy_kl_target_ratio_pct: float = 0.03
+  policy_kl_max_weight: float = 10.0
+  policy_gamma_start: float = 0.10
+  policy_gamma_end: float = 0.0
+  policy_gamma_delay_epochs: float = 20.0
+  policy_gamma_ramp_end_epoch: float = 50.0
+
   # Pillar 2: 48-Fold O_h Symmetry Equivariance + Gamma-Blended KL Consistency
   enable_symmetry_consistency: bool = True
   use_mirror_symmetries: bool = True     # True = all 48 O_h; False = 24 proper rotations
@@ -308,18 +318,21 @@ class GeodeConfig:
 def apply_preset(cfg: GeodeConfig, preset: str) -> GeodeConfig:
   if preset == "reservoir_baseline":
     cfg.enable_policy_head = False
+    cfg.enable_policy_kl = False
     cfg.enable_w1_chain = False
     cfg.enable_cone_envelope = False
     cfg.enable_bellman_plus = False
     cfg.enable_pcgrad = False
   elif preset == "chains":
     cfg.enable_policy_head = True
+    cfg.enable_policy_kl = True
     cfg.enable_w1_chain = True
     cfg.enable_cone_envelope = True
     cfg.enable_bellman_plus = False
     cfg.enable_pcgrad = False
   elif preset == "full_geode":
     cfg.enable_policy_head = True
+    cfg.enable_policy_kl = True
     cfg.enable_w1_chain = True
     cfg.enable_cone_envelope = True
     cfg.enable_bellman_plus = True
@@ -901,6 +914,20 @@ class GeodePredictor(LightningModule):
         steps_per_epoch=cfg.steps_per_epoch,
         max_weight=cfg.policy_max_weight,
     )
+    self.policy_gamma_schedule = LinearScheduledValue(
+        start_val=cfg.policy_gamma_start,
+        end_val=cfg.policy_gamma_end,
+        delay_epochs=cfg.policy_gamma_delay_epochs,
+        ramp_end_epoch=cfg.policy_gamma_ramp_end_epoch,
+    )
+    self.policy_kl_schedule = ResumableAdaptiveRatioSchedule(
+        delay_epochs=cfg.policy_kl_delay_epochs,
+        ramp_end_epoch=cfg.policy_kl_ramp_end_epoch,
+        target_ratio_pct=cfg.policy_kl_target_ratio_pct,
+        ema_epoch_fraction=cfg.ema_epoch_fraction,
+        steps_per_epoch=cfg.steps_per_epoch,
+        max_weight=cfg.policy_kl_max_weight,
+    )
     self.w1_schedule = ResumableAdaptiveRatioSchedule(
         delay_epochs=cfg.w1_delay_epochs,
         ramp_end_epoch=cfg.w1_ramp_end_epoch,
@@ -1044,7 +1071,9 @@ class GeodePredictor(LightningModule):
 
     last_pos = (depths - 1).clamp(min=0)
     last_act = subwords.gather(1, last_pos.unsqueeze(1)).squeeze(1)
-    descent_move = self.anti_actions_pad[last_act]
+    descent_move = torch.where(
+        depths >= 1, self.anti_actions_pad[last_act], torch.zeros_like(last_act)
+    )
 
     return states.to(torch.uint8), depths, descent_move
 
@@ -1344,24 +1373,23 @@ class GeodePredictor(LightningModule):
     all_pol_probs = []
     S = self.num_symmetries
 
-    # Inverse action transform map so symmetrized policy predictions align back to base frame
+    # Direct pullback: base move a0 sits at action_transforms[t, a0] in symmetry frame t
     if return_policy and self.network.policy_head is not None:
-      inv_act_map = torch.argsort(self.action_transforms[:S], dim=-1)  # (S, 18)
+      act_map = self.action_transforms[:S]  # (S, 18)
     else:
-      inv_act_map = None
+      act_map = None
 
     with torch.no_grad():
       for i in range(0, x_pairs.size(0), chunk_size):
         chunk = x_pairs[i : i + chunk_size]
         x_all, _ = self._expand_symmetries(chunk, k_sub=None)
-        out = self.network(x_all, return_policy=(inv_act_map is not None))
-        if inv_act_map is not None:
+        out = self.network(x_all, return_policy=(act_map is not None))
+        if act_map is not None:
           d_logits, p_logits = out
           d_probs = fixed_softmax(d_logits.view(-1, S, self.num_classes), dim=-1).mean(dim=1)
           p_probs_sym = fixed_softmax(p_logits.view(-1, S, 18), dim=-1)
-          # Map move probabilities from each symmetry frame back into the base frame
           p_probs_aligned = torch.gather(
-              p_probs_sym, 2, inv_act_map.unsqueeze(0).expand(chunk.size(0), -1, -1)
+              p_probs_sym, 2, act_map.unsqueeze(0).expand(chunk.size(0), -1, -1)
           ).mean(dim=1)
           all_dist_probs.append(d_probs)
           all_pol_probs.append(p_probs_aligned)
@@ -1370,7 +1398,7 @@ class GeodePredictor(LightningModule):
           all_dist_probs.append(d_probs)
 
     dist_out = torch.cat(all_dist_probs, dim=0)
-    if inv_act_map is not None:
+    if act_map is not None:
       return dist_out, torch.cat(all_pol_probs, dim=0)
     return dist_out
 
@@ -1385,7 +1413,8 @@ class GeodePredictor(LightningModule):
     x_pairs = self._states_to_gram(states)
 
     want_policy = self.cfg.enable_policy_head and self.network.policy_head is not None
-    gamma = self.gamma_schedule.get_value(current_epoch)
+    gamma = min(max(self.gamma_schedule.get_value(current_epoch), 0.0), 1.0 - 1e-6)
+    pol_gamma = min(max(self.policy_gamma_schedule.get_value(current_epoch), 0.0), 1.0 - 1e-6)
 
     if self.cfg.enable_symmetry_consistency:
       K = min(self.cfg.k_symmetries, self.num_symmetries)
@@ -1413,29 +1442,65 @@ class GeodePredictor(LightningModule):
         log_centroid = (
             b_max + torch.log1p(torch.expm1(log_probs - b_max).mean(dim=1, keepdim=True))
         ).squeeze(1)
-        is_t = F.one_hot(depths, num_classes=self.num_classes).bool()
-        log_blended = torch.where(
-            is_t,
-            torch.log1p((1.0 - gamma) * torch.expm1(log_centroid)),
-            log_centroid + math.log1p(-gamma),
-        )
+        if gamma > 0.0:
+          is_t = F.one_hot(depths, num_classes=self.num_classes).bool()
+          log_blended = torch.where(
+              is_t,
+              torch.log1p((1.0 - gamma) * torch.expm1(log_centroid)),
+              log_centroid + math.log1p(-gamma),
+          )
+        else:
+          log_blended = log_centroid
 
       log_probs_flat = log_probs.view(-1, self.num_classes)
       log_blended_flat = log_blended.unsqueeze(1).expand(-1, K, -1).reshape(-1, self.num_classes)
       kl_blended = fixed_kl_div(dist_logits_flat, log_blended_flat, log_q=log_probs_flat)
       weighted_kl, _ = self.kl_schedule.scale_and_cap(sup_loss, kl_blended, current_epoch)
 
-      # Equivariant Descent-Cone Policy CE (masked to depth >= 1)
+      # Equivariant Descent-Cone Policy CE + Delayed Aligned Policy KL (masked to depth >= 1)
       weighted_pol = sup_loss.new_zeros(())
       pol_loss_raw = None
+      weighted_pol_kl = sup_loss.new_zeros(())
+      pol_kl_raw = None
       if want_policy and pol_logits_flat is not None:
-        pol_mask = (depths >= 1).unsqueeze(1).expand(-1, K).reshape(-1)
-        if pol_mask.any():
-          pol_targets = self.action_transforms[sym_idx][:, descent_move].T.contiguous().reshape(-1)
-          pol_loss_raw = fixed_cross_entropy(pol_logits_flat[pol_mask], pol_targets[pol_mask])
+        valid_b = depths >= 1
+        if valid_b.any():
+          pol_logits_sym = pol_logits_flat.view(B, K, 18)
+          pol_logits_v_raw = pol_logits_sym[valid_b]  # (B_v, K, 18)
+          pol_targets = self.action_transforms[sym_idx][:, descent_move[valid_b]].T.contiguous().reshape(-1)
+          pol_loss_raw = fixed_cross_entropy(pol_logits_v_raw.reshape(-1, 18), pol_targets)
           weighted_pol, _ = self.policy_schedule.scale_and_cap(sup_loss, pol_loss_raw, current_epoch)
 
-      loss_geo = sup_loss + weighted_kl + weighted_pol
+          if self.cfg.enable_policy_kl:
+            align_idx = self.action_transforms[sym_idx].unsqueeze(0).expand(pol_logits_v_raw.size(0), -1, -1)
+            p_logits_v = torch.gather(pol_logits_v_raw, dim=2, index=align_idx)  # (B_v, K, 18)
+            p_log_q = fixed_log_softmax(p_logits_v, dim=-1)
+
+            with torch.no_grad():
+              p_bmax = p_log_q.amax(dim=1, keepdim=True)
+              p_log_centroid = (
+                  p_bmax + torch.log1p(torch.expm1(p_log_q - p_bmax).mean(dim=1, keepdim=True))
+              ).squeeze(1)  # (B_v, 18)
+              if pol_gamma > 0.0:
+                is_move = F.one_hot(descent_move[valid_b], num_classes=18).bool()
+                p_log_target = torch.where(
+                    is_move,
+                    torch.log1p((1.0 - pol_gamma) * torch.expm1(p_log_centroid)),
+                    p_log_centroid + math.log1p(-pol_gamma),
+                )
+              else:
+                p_log_target = p_log_centroid
+
+            pol_kl_raw = fixed_kl_div(
+                p_logits_v.reshape(-1, 18),
+                p_log_target.unsqueeze(1).expand(-1, K, -1).reshape(-1, 18),
+                log_q=p_log_q.reshape(-1, 18),
+            )
+            weighted_pol_kl, _ = self.policy_kl_schedule.scale_and_cap(
+                sup_loss, pol_kl_raw, current_epoch
+            )
+
+      loss_geo = sup_loss + weighted_kl + weighted_pol + weighted_pol_kl
     else:
       out = self.network(x_pairs, return_policy=want_policy)
       if want_policy:
@@ -1452,6 +1517,8 @@ class GeodePredictor(LightningModule):
       weighted_kl = sup_loss.new_zeros(())
       weighted_pol = sup_loss.new_zeros(())
       pol_loss_raw = None
+      weighted_pol_kl = sup_loss.new_zeros(())
+      pol_kl_raw = None
       if want_policy and pol_logits is not None:
         pol_mask = depths >= 1
         if pol_mask.any():
@@ -1519,6 +1586,11 @@ class GeodePredictor(LightningModule):
     if pol_loss_raw is not None:
       self.log("train/policy_ce", pol_loss_raw.detach(), on_step=False, on_epoch=True)
       self.log("ratio/policy_pct", (weighted_pol.detach() / denom) * 100.0, on_step=False, on_epoch=True)
+
+    if pol_kl_raw is not None:
+      self.log("train/policy_kl", pol_kl_raw.detach(), on_step=False, on_epoch=True)
+      self.log("ratio/policy_kl_pct", (weighted_pol_kl.detach() / denom) * 100.0, on_step=False, on_epoch=True)
+      self.log("sched/policy_gamma", pol_gamma, on_step=False, on_epoch=True)
 
     if reg_out["w1"] is not None:
       self.log("train/w1_chain", reg_out["w1"].detach(), on_step=False, on_epoch=True)
@@ -1588,37 +1660,60 @@ class GeodePredictor(LightningModule):
     return val_loss
 
   def on_validation_epoch_end(self) -> None:
-    """Zero-gradient diagnostic measuring OOD symmetry variance across all 48 O_h frames."""
+    """Zero-gradient diagnostic measuring OOD symmetry variance across all O_h frames."""
     if self.ood_probe_states is None or self.trainer.sanity_checking:
       return
     S = self.num_symmetries
+    want_policy = self.cfg.enable_policy_head and self.network.policy_head is not None
+    act_map = self.action_transforms[:S] if want_policy else None
+
     x_pairs = self._states_to_gram(self.ood_probe_states)
     evs_list = []
     kls_list = []
+    pol_kls_list = []
     chunk_size = 64
 
     with torch.no_grad():
       for i in range(0, x_pairs.size(0), chunk_size):
         chunk = x_pairs[i : i + chunk_size]
         x_all, _ = self._expand_symmetries(chunk, k_sub=None)
-        logits = self.network(x_all).view(-1, S, self.num_classes)
+        out = self.network(x_all, return_policy=want_policy)
+        if want_policy:
+          d_logits_raw, p_logits_raw = out
+        else:
+          d_logits_raw, p_logits_raw = out, None
+
+        logits = d_logits_raw.view(-1, S, self.num_classes)
         log_q = fixed_log_softmax(logits, dim=-1)
         probs = torch.exp(log_q)
-        evs = (probs * self.eval_distances).sum(dim=-1)  # (c, S)
+        evs = (probs * self.eval_distances).sum(dim=-1)
         evs_list.append(evs)
 
         b_max = log_q.amax(dim=1, keepdim=True)
-        log_cent = (b_max + torch.log1p(torch.expm1(log_q - b_max).mean(dim=1, keepdim=True)))
+        log_cent = b_max + torch.log1p(torch.expm1(log_q - b_max).mean(dim=1, keepdim=True))
         p_cent = torch.exp(log_cent)
-        # KL(centroid || view) averaged across views
         kl = (p_cent * (log_cent - log_q)).sum(dim=-1).mean(dim=-1)
         kls_list.append(kl)
 
-    all_evs = torch.cat(evs_list, dim=0)  # (N_ood, S)
+        if want_policy and p_logits_raw is not None:
+          p_logits_sym = p_logits_raw.view(-1, S, 18)
+          p_aligned = torch.gather(
+              p_logits_sym, 2, act_map.unsqueeze(0).expand(chunk.size(0), -1, -1)
+          )
+          p_log_q = fixed_log_softmax(p_aligned, dim=-1)
+          p_bmax = p_log_q.amax(dim=1, keepdim=True)
+          p_log_cent = p_bmax + torch.log1p(torch.expm1(p_log_q - p_bmax).mean(dim=1, keepdim=True))
+          p_pol_cent = torch.exp(p_log_cent)
+          p_kl = (p_pol_cent * (p_log_cent - p_log_q)).sum(dim=-1).mean(dim=-1)
+          pol_kls_list.append(p_kl)
+
+    all_evs = torch.cat(evs_list, dim=0)
     all_kls = torch.cat(kls_list, dim=0)
     self.log("val/ood_sym_std", all_evs.std(dim=-1).mean(), on_epoch=True)
     self.log("val/ood_sym_kl", all_kls.mean(), on_epoch=True)
     self.log("val/ood_probe_mean_ev", all_evs.mean(), on_epoch=True)
+    if pol_kls_list:
+      self.log("val/ood_pol_sym_kl", torch.cat(pol_kls_list, dim=0).mean(), on_epoch=True)
 
   def configure_optimizers(self):
     optimizer = AdamW(
