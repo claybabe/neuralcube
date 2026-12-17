@@ -435,15 +435,33 @@ class LogarithmicSingleCycleCosineSchedule:
     return 10.0 ** log_lr
 
 
+if hasattr(torch.serialization, "add_safe_globals"):
+  torch.serialization.add_safe_globals([LogarithmicSingleCycleCosineSchedule])
+
+
 class _LRMultiplierCallable:
-  """Module-level picklable LR multiplier (Windows spawn & Linux safe)."""
+  """Picklable, primitive-only LR multiplier (weights_only=True & Windows spawn safe)."""
 
   def __init__(self, schedule: LogarithmicSingleCycleCosineSchedule, peak_lr: float):
-    self.schedule = schedule
+    self.log_start_lr = float(schedule.log_start_lr)
+    self.log_peak_lr = float(schedule.log_peak_lr)
+    self.log_end_lr = float(schedule.log_end_lr)
+    self.warmup_steps = int(schedule.warmup_steps)
+    self.decay_steps = int(schedule.decay_steps)
+    self.warmup_power = float(schedule.warmup_power)
+    self.decay_power = float(schedule.decay_power)
     self.peak_lr = float(peak_lr)
 
   def __call__(self, step: int) -> float:
-    return self.schedule.get_value(step) / self.peak_lr
+    if step < self.warmup_steps:
+      progress = (step / self.warmup_steps) ** self.warmup_power
+      log_lr = self.log_start_lr + (self.log_peak_lr - self.log_start_lr) * math.sin(0.5 * math.pi * progress)
+    else:
+      progress = min(max((step - self.warmup_steps) / self.decay_steps, 0.0), 1.0)
+      cosine_decay = 0.5 * (1.0 + math.cos(math.pi * progress))
+      shaped_decay = cosine_decay ** self.decay_power
+      log_lr = self.log_end_lr + (self.log_peak_lr - self.log_end_lr) * shaped_decay
+    return (10.0 ** log_lr) / self.peak_lr
 
 
 class LinearScheduledValue:
@@ -595,7 +613,7 @@ class AutoDepthCurriculum(nn.Module):
 
 
 # ==============================================================================
-# 5. ZERO-I/O VIRTUAL EPOCH DATAMODULE + FROZEN VALIDATION SUITE
+# 5. ZERO-I/O STATEFUL VIRTUAL EPOCH DATAMODULE + FROZEN VALIDATION SUITE
 # ==============================================================================
 
 class _StepIndexDataset(Dataset):
@@ -609,6 +627,36 @@ class _StepIndexDataset(Dataset):
 
   def __getitem__(self, idx: int) -> int:
     return idx
+
+
+class _StatefulStepDataLoader(DataLoader):
+  """
+  Zero-I/O stateful step loader implementing Lightning's state_dict / load_state_dict
+  protocol so mid-epoch resumes continue at the exact remaining step count without
+  warnings or restarting the interrupted epoch from 0.
+  """
+
+  def __init__(self, num_steps: int):
+    super().__init__(_StepIndexDataset(num_steps), batch_size=None, num_workers=0)
+    self.num_steps = int(num_steps)
+    self._step_in_epoch = 0
+
+  def __len__(self) -> int:
+    return self.num_steps
+
+  def __iter__(self):
+    start = int(self._step_in_epoch) % self.num_steps
+    for step in range(start, self.num_steps):
+      self._step_in_epoch = step + 1
+      yield step
+    self._step_in_epoch = 0
+
+  def state_dict(self) -> dict[str, int]:
+    return {"step_in_epoch": int(self._step_in_epoch % self.num_steps)}
+
+  def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+    if isinstance(state_dict, dict) and "step_in_epoch" in state_dict:
+      self._step_in_epoch = int(state_dict["step_in_epoch"]) % self.num_steps
 
 
 class _FixedValidationDataset(Dataset):
@@ -636,6 +684,8 @@ class GeodeDataModule(LightningDataModule):
     self.train_paths_np: np.ndarray | None = None
     self.val_ds: _FixedValidationDataset | None = None
     self.ood_probe_states: torch.Tensor | None = None
+    self._train_loader: _StatefulStepDataLoader | None = None
+    self._pending_loader_state: dict[str, Any] | None = None
 
   def prepare_data(self) -> None:
     meta_path = os.path.join(self.cfg.master_dir, "master_meta.json")
@@ -723,11 +773,25 @@ class GeodeDataModule(LightningDataModule):
     )
 
   def train_dataloader(self) -> DataLoader:
-    return DataLoader(
-        _StepIndexDataset(self.cfg.steps_per_epoch),
-        batch_size=None,
-        num_workers=0,
-    )
+    if self._train_loader is None:
+      self._train_loader = _StatefulStepDataLoader(self.cfg.steps_per_epoch)
+      if self._pending_loader_state is not None:
+        self._train_loader.load_state_dict(self._pending_loader_state)
+        self._pending_loader_state = None
+    return self._train_loader
+
+  def state_dict(self) -> dict[str, Any]:
+    if self._train_loader is not None:
+      return {"train_loader": self._train_loader.state_dict()}
+    return {}
+
+  def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+    loader_sd = state_dict.get("train_loader") if isinstance(state_dict, dict) else None
+    if loader_sd is not None:
+      if self._train_loader is not None:
+        self._train_loader.load_state_dict(loader_sd)
+      else:
+        self._pending_loader_state = loader_sd
 
   def val_dataloader(self) -> DataLoader:
     return DataLoader(
@@ -791,7 +855,10 @@ class GeodePredictor(LightningModule):
     if isinstance(cfg, dict):
       cfg = GeodeConfig.from_dict(cfg)
     self.cfg = cfg
-    self.save_hyperparameters({"cfg": asdict(cfg)})
+    # Bind plain dict to local `cfg` so Lightning saves only primitives and skips array comparisons
+    cfg = asdict(cfg)
+    self.save_hyperparameters("cfg")
+    cfg = self.cfg
 
     # Manual optimization enables exact One-Sided Geodesic PCGrad and true pre-clip norm logging
     self.automatic_optimization = False
@@ -958,6 +1025,11 @@ class GeodePredictor(LightningModule):
     self.register_buffer("clip_rate_ema", torch.tensor(0.0, dtype=torch.float32))
     self.register_buffer("pcgrad_conflict_ema", torch.tensor(0.0, dtype=torch.float32))
     self.register_buffer("grad_ema_steps", torch.tensor(0, dtype=torch.long))
+
+    # Per-step scratch values bridged between training_step and on_before_optimizer_step
+    self._last_pre_clip_norm: float = 0.0
+    self._last_clip_val: float = cfg.grad_clip
+    self._last_pcgrad_conflict: float | None = None
 
   def set_runtime_buffers(
       self,
@@ -1248,7 +1320,7 @@ class GeodePredictor(LightningModule):
     }
 
   # ----------------------------------------------------------------------------
-  # Pillar 5: Manual Optimization with One-Sided PCGrad & True Pre-Clip Norm
+  # Pillar 5: Manual Optimization with One-Sided PCGrad & Post-Unscale Clipping
   # ----------------------------------------------------------------------------
 
   def _get_grad_scaler_scale(self) -> float:
@@ -1256,18 +1328,6 @@ class GeodePredictor(LightningModule):
     if scaler is not None and scaler.is_enabled():
       return float(scaler.get_scale())
     return 1.0
-
-  @torch.no_grad()
-  def _measure_unscaled_grad_norm(self, params: list[nn.Parameter]) -> float:
-    grads = [p.grad for p in params if p.grad is not None]
-    if not grads:
-      return 0.0
-    total_norm = torch.linalg.vector_norm(
-        torch.stack([torch.linalg.vector_norm(g.detach().float(), 2.0) for g in grads]),
-        2.0,
-    ).item()
-    scale = self._get_grad_scaler_scale()
-    return total_norm / max(scale, 1e-12)
 
   def _get_clip_threshold(self) -> float:
     if not self.cfg.enable_adaptive_grad_clip or int(self.grad_ema_steps.item()) < 50:
@@ -1281,6 +1341,36 @@ class GeodePredictor(LightningModule):
             self.cfg.adaptive_clip_max,
         )
     )
+
+  def on_before_optimizer_step(self, optimizer) -> None:
+    """
+    Invoked by Lightning inside MixedPrecision.optimizer_step AFTER
+    GradScaler.unscale_(optimizer) and BEFORE GradScaler.step(optimizer),
+    guaranteeing true unscaled norm telemetry and accurate 16-mixed clipping.
+    """
+    params = [p for p in self.network.parameters() if p.requires_grad]
+    grads = [p.grad for p in params if p.grad is not None]
+    if grads:
+      pre_clip_norm = torch.linalg.vector_norm(
+          torch.stack([torch.linalg.vector_norm(g.detach().float(), 2.0) for g in grads]),
+          2.0,
+      ).item()
+    else:
+      pre_clip_norm = 0.0
+
+    clip_val = self._get_clip_threshold()
+    self._last_pre_clip_norm = pre_clip_norm
+    self._last_clip_val = clip_val
+
+    if math.isfinite(pre_clip_norm):
+      was_clipped = 1.0 if pre_clip_norm > clip_val else 0.0
+      b = self.cfg.grad_norm_ema_beta
+      self.grad_norm_ema.mul_(b).add_(pre_clip_norm * (1.0 - b))
+      self.clip_rate_ema.mul_(b).add_(was_clipped * (1.0 - b))
+      if self._last_pcgrad_conflict is not None:
+        self.pcgrad_conflict_ema.mul_(b).add_(self._last_pcgrad_conflict * (1.0 - b))
+      self.grad_ema_steps.add_(1)
+      self.clip_gradients(optimizer, gradient_clip_val=clip_val, gradient_clip_algorithm="norm")
 
   def _backward_with_optional_pcgrad(
       self,
@@ -1550,84 +1640,81 @@ class GeodePredictor(LightningModule):
 
     loss_reg = sum(reg_terms) if reg_terms else None
 
-    # ---- Pillar 5: Backward (with optional PCGrad), True Pre-Clip Telemetry & Step ----
+    # ---- Pillar 5: Backward (with optional PCGrad), Step (clips in on_before_optimizer_step) ----
     cos_sim, conflict = self._backward_with_optional_pcgrad(opt, loss_geo, loss_reg, step_idx)
+    self._last_pcgrad_conflict = conflict
 
-    params = [p for p in self.network.parameters() if p.requires_grad]
-    pre_clip_norm = self._measure_unscaled_grad_norm(params)
-    clip_val = self._get_clip_threshold()
+    scale_before = self._get_grad_scaler_scale()
+    opt.step()  # Unscales -> on_before_optimizer_step (measures & clips) -> scaler.step -> scaler.update
+    scale_after = self._get_grad_scaler_scale()
 
-    if math.isfinite(pre_clip_norm):
-      was_clipped = 1.0 if pre_clip_norm > clip_val else 0.0
-      b = self.cfg.grad_norm_ema_beta
-      self.grad_norm_ema.mul_(b).add_(pre_clip_norm * (1.0 - b))
-      self.clip_rate_ema.mul_(b).add_(was_clipped * (1.0 - b))
-      if conflict is not None:
-        self.pcgrad_conflict_ema.mul_(b).add_(conflict * (1.0 - b))
-      self.grad_ema_steps.add_(1)
+    # Only step LR and EMA when GradScaler did not skip due to FP16 overflow
+    if scale_after >= scale_before:
+      sch.step()
+      ema_decay = self._update_ema_network()
+    else:
+      n_ema = float(self.ema_updates.item())
+      ema_decay = min(self.cfg.bellman_ema_decay, (1.0 + n_ema) / (10.0 + n_ema)) if self.ema_network is not None else 0.0
 
-    self.clip_gradients(opt, gradient_clip_val=clip_val, gradient_clip_algorithm="norm")
-    opt.step()
-    sch.step()
-    ema_decay = self._update_ema_network()
-
-    # ---- Focused, Non-Redundant Telemetry ----
+    # ---- Focused, Non-Redundant Telemetry (explicit batch_size for int-indexed DataLoader) ----
+    bs = self.cfg.batch_size
     total_loss_val = loss_geo.detach() + (loss_reg.detach() if loss_reg is not None else 0.0)
     denom = sup_loss.detach() + 1e-8
-    self.log("train/loss", total_loss_val, on_step=True, on_epoch=True, prog_bar=True)
-    self.log("train/geo_ce", sup_loss.detach(), on_step=False, on_epoch=True, prog_bar=True)
-    self.log("sched/lr", opt.param_groups[0]["lr"], on_step=True, prog_bar=False)
+    self.log("train/loss", total_loss_val, on_step=True, on_epoch=True, prog_bar=True, batch_size=bs)
+    self.log("train/geo_ce", sup_loss.detach(), on_step=False, on_epoch=True, prog_bar=True, batch_size=bs)
+    self.log("sched/lr", opt.param_groups[0]["lr"], on_step=True, prog_bar=False, batch_size=bs)
 
     if kl_blended is not None:
-      self.log("train/kl_blended", kl_blended.detach(), on_step=False, on_epoch=True)
-      self.log("ratio/kl_pct", (weighted_kl.detach() / denom) * 100.0, on_step=False, on_epoch=True)
-      self.log("sched/gamma", gamma, on_step=False, on_epoch=True)
+      self.log("train/kl_blended", kl_blended.detach(), on_step=False, on_epoch=True, batch_size=bs)
+      self.log("ratio/kl_pct", (weighted_kl.detach() / denom) * 100.0, on_step=False, on_epoch=True, batch_size=bs)
+      self.log("sched/gamma", gamma, on_step=False, on_epoch=True, batch_size=bs)
 
     if pol_loss_raw is not None:
-      self.log("train/policy_ce", pol_loss_raw.detach(), on_step=False, on_epoch=True)
-      self.log("ratio/policy_pct", (weighted_pol.detach() / denom) * 100.0, on_step=False, on_epoch=True)
+      self.log("train/policy_ce", pol_loss_raw.detach(), on_step=False, on_epoch=True, batch_size=bs)
+      self.log("ratio/policy_pct", (weighted_pol.detach() / denom) * 100.0, on_step=False, on_epoch=True, batch_size=bs)
 
     if pol_kl_raw is not None:
-      self.log("train/policy_kl", pol_kl_raw.detach(), on_step=False, on_epoch=True)
-      self.log("ratio/policy_kl_pct", (weighted_pol_kl.detach() / denom) * 100.0, on_step=False, on_epoch=True)
-      self.log("sched/policy_gamma", pol_gamma, on_step=False, on_epoch=True)
+      self.log("train/policy_kl", pol_kl_raw.detach(), on_step=False, on_epoch=True, batch_size=bs)
+      self.log("ratio/policy_kl_pct", (weighted_pol_kl.detach() / denom) * 100.0, on_step=False, on_epoch=True, batch_size=bs)
+      self.log("sched/policy_gamma", pol_gamma, on_step=False, on_epoch=True, batch_size=bs)
 
     if reg_out["w1"] is not None:
-      self.log("train/w1_chain", reg_out["w1"].detach(), on_step=False, on_epoch=True)
-      self.log("ratio/w1_pct", (weighted_w1.detach() / denom) * 100.0, on_step=False, on_epoch=True)
+      self.log("train/w1_chain", reg_out["w1"].detach(), on_step=False, on_epoch=True, batch_size=bs)
+      self.log("ratio/w1_pct", (weighted_w1.detach() / denom) * 100.0, on_step=False, on_epoch=True, batch_size=bs)
 
     if reg_out["cone"] is not None:
-      self.log("train/cone", reg_out["cone"].detach(), on_step=False, on_epoch=True)
-      self.log("ratio/cone_pct", (weighted_cone.detach() / denom) * 100.0, on_step=False, on_epoch=True)
+      self.log("train/cone", reg_out["cone"].detach(), on_step=False, on_epoch=True, batch_size=bs)
+      self.log("ratio/cone_pct", (weighted_cone.detach() / denom) * 100.0, on_step=False, on_epoch=True, batch_size=bs)
 
     if reg_out["bellman"] is not None:
-      self.log("train/bellman_plus", reg_out["bellman"].detach(), on_step=False, on_epoch=True)
-      self.log("ratio/bellman_pct", (weighted_bellman.detach() / denom) * 100.0, on_step=False, on_epoch=True)
-      self.log("sched/ema_decay", ema_decay, on_step=False, on_epoch=True)
+      self.log("train/bellman_plus", reg_out["bellman"].detach(), on_step=False, on_epoch=True, batch_size=bs)
+      self.log("ratio/bellman_pct", (weighted_bellman.detach() / denom) * 100.0, on_step=False, on_epoch=True, batch_size=bs)
+      self.log("sched/ema_decay", ema_decay, on_step=False, on_epoch=True, batch_size=bs)
 
     if reg_out["ood_ev"] is not None:
-      self.log("ood/mean_ev", reg_out["ood_ev"].mean(), on_step=False, on_epoch=True)
-      self.log("ood/min_ev", reg_out["ood_ev"].min(), on_step=False, on_epoch=True)
-      self.log("ood/chain_viol_rate", reg_out["viol_rate"], on_step=False, on_epoch=True)
+      self.log("ood/mean_ev", reg_out["ood_ev"].mean(), on_step=False, on_epoch=True, batch_size=bs)
+      self.log("ood/min_ev", reg_out["ood_ev"].min(), on_step=False, on_epoch=True, batch_size=bs)
+      self.log("ood/chain_viol_rate", reg_out["viol_rate"], on_step=False, on_epoch=True, batch_size=bs)
 
     n_g = int(self.grad_ema_steps.item())
     if n_g > 0:
       bc = max(1e-12, 1.0 - (self.cfg.grad_norm_ema_beta ** n_g))
-      self.log("grad/pre_clip_norm", pre_clip_norm, on_step=True, on_epoch=False)
-      self.log("grad/clip_rate_ema", float(self.clip_rate_ema.item()) / bc, on_step=True, on_epoch=False)
+      self.log("grad/pre_clip_norm", self._last_pre_clip_norm, on_step=True, on_epoch=False, batch_size=bs)
+      self.log("grad/clip_rate_ema", float(self.clip_rate_ema.item()) / bc, on_step=True, on_epoch=False, batch_size=bs)
       if self.cfg.enable_adaptive_grad_clip:
-        self.log("grad/clip_threshold", clip_val, on_step=True, on_epoch=False)
+        self.log("grad/clip_threshold", self._last_clip_val, on_step=True, on_epoch=False, batch_size=bs)
       if cos_sim is not None:
-        self.log("grad/geo_reg_cosine", cos_sim, on_step=False, on_epoch=True)
-        self.log("grad/pcgrad_conflict_rate", float(self.pcgrad_conflict_ema.item()) / bc, on_step=False, on_epoch=True)
+        self.log("grad/geo_reg_cosine", cos_sim, on_step=False, on_epoch=True, batch_size=bs)
+        self.log("grad/pcgrad_conflict_rate", float(self.pcgrad_conflict_ema.item()) / bc, on_step=False, on_epoch=True, batch_size=bs)
 
-    if self.cfg.enable_auto_depth_curriculum and batch_idx == 0:
+    if self.cfg.enable_auto_depth_curriculum and (batch_idx == 0 or (step_idx % max(1, self.cfg.steps_per_epoch) == 0)):
       p_d = self.depth_curriculum.get_probs()
       ent = -(p_d * torch.log(p_d.clamp(min=1e-12))).sum() / math.log(self.num_classes)
-      self.log("sched/depth_norm_entropy", ent, on_step=False, on_epoch=True)
+      self.log("sched/depth_norm_entropy", ent, on_step=False, on_epoch=True, batch_size=bs)
 
   def validation_step(self, batch, batch_idx: int):
     states, depths, descent_moves = batch
+    bs = states.size(0)
     want_policy = self.cfg.enable_policy_head and self.network.policy_head is not None
     out = self.forward(states, return_policy=want_policy)
     if want_policy:
@@ -1643,19 +1730,19 @@ class GeodePredictor(LightningModule):
     abs_err = torch.abs(expected_d - depths.float())
     ev_error = abs_err.mean()
 
-    self.log("val_loss", val_loss, on_epoch=True, prog_bar=True)
-    self.log("val_acc", acc, on_epoch=True, prog_bar=True)
-    self.log("val_ev_error", ev_error, on_epoch=True, prog_bar=True)
+    self.log("val_loss", val_loss, on_epoch=True, prog_bar=True, batch_size=bs)
+    self.log("val_acc", acc, on_epoch=True, prog_bar=True, batch_size=bs)
+    self.log("val_ev_error", ev_error, on_epoch=True, prog_bar=True, batch_size=bs)
 
     deep_mask = depths >= 12
     if deep_mask.any():
-      self.log("val/ev_error_deep", abs_err[deep_mask].mean(), on_epoch=True, prog_bar=False)
+      self.log("val/ev_error_deep", abs_err[deep_mask].mean(), on_epoch=True, prog_bar=False, batch_size=int(deep_mask.sum().item()))
 
     if pol_probs is not None:
       pol_mask = depths >= 1
       if pol_mask.any():
         pol_acc = (torch.argmax(pol_probs[pol_mask], dim=-1) == descent_moves[pol_mask]).float().mean()
-        self.log("val/policy_acc", pol_acc, on_epoch=True, prog_bar=False)
+        self.log("val/policy_acc", pol_acc, on_epoch=True, prog_bar=False, batch_size=int(pol_mask.sum().item()))
 
     return val_loss
 
@@ -1709,11 +1796,19 @@ class GeodePredictor(LightningModule):
 
     all_evs = torch.cat(evs_list, dim=0)
     all_kls = torch.cat(kls_list, dim=0)
-    self.log("val/ood_sym_std", all_evs.std(dim=-1).mean(), on_epoch=True)
-    self.log("val/ood_sym_kl", all_kls.mean(), on_epoch=True)
-    self.log("val/ood_probe_mean_ev", all_evs.mean(), on_epoch=True)
+    n_ood = all_evs.size(0)
+    self.log("val/ood_sym_std", all_evs.std(dim=-1).mean(), on_epoch=True, batch_size=n_ood)
+    self.log("val/ood_sym_kl", all_kls.mean(), on_epoch=True, batch_size=n_ood)
+    self.log("val/ood_probe_mean_ev", all_evs.mean(), on_epoch=True, batch_size=n_ood)
     if pol_kls_list:
-      self.log("val/ood_pol_sym_kl", torch.cat(pol_kls_list, dim=0).mean(), on_epoch=True)
+      self.log("val/ood_pol_sym_kl", torch.cat(pol_kls_list, dim=0).mean(), on_epoch=True, batch_size=n_ood)
+
+  def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+    """Scrubs legacy nested schedule object from older checkpoints for clean weights_only=True saves."""
+    for sched_sd in checkpoint.get("lr_schedulers", []):
+      for fn_state in sched_sd.get("lr_lambdas", []):
+        if isinstance(fn_state, dict):
+          fn_state.pop("schedule", None)
 
   def configure_optimizers(self):
     optimizer = AdamW(
@@ -1796,10 +1891,11 @@ class ProgressTrackerCallback(Callback):
     self._write(trainer, status)
 
   def on_exception(self, trainer: Trainer, pl_module: LightningModule, exception: BaseException) -> None:
-    try:
-      trainer.save_checkpoint(os.path.join(self.run_dir, "last.ckpt"))
-    except Exception:
-      pass
+    if trainer.global_step > 0:
+      try:
+        trainer.save_checkpoint(os.path.join(self.run_dir, "last.ckpt"))
+      except Exception:
+        pass
     self._write(trainer, "interrupted")
 
 
