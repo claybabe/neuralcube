@@ -88,11 +88,11 @@ def fixed_kl_div(
     log_q: torch.Tensor | None = None,
 ) -> torch.Tensor:
   """
-  Numerically exact KL(p || q) with Softmax Cancellation fix in float32.
-  Two-branch KL evaluation:
-    - b <= 20: exact near-zero cancellation-free log1p(sum(p * expm1(d)))
-    - b >  20: overflow-safe b + log(sum(p * exp(d - b)))
-  Returns forward KL with straight-through exact zero-sum gradient w.r.t. z_s.
+  Numerically exact KL(p || q) in float32 using term-wise non-negative Bregman form:
+    KL(p || q) = sum_i [q_i - p_i - p_i * (log q_i - log p_i)]
+  Masks p == 0 bins so sharp targets (margins < -89) never inflate KL scalars,
+  uses a Taylor/expm1 branch near delta == 0 to avoid catastrophic cancellation,
+  and attaches the exact zero-sum straight-through gradient w.r.t. z_s.
   """
   z_s_f = z_s.float()
   log_p_f = log_p.float().detach()
@@ -103,24 +103,22 @@ def fixed_kl_div(
     p = torch.exp(log_p_f)
     p = p / p.sum(dim=-1, keepdim=True).clamp(min=1e-30)
 
-    delta = log_q_f - log_p_f
-    d = delta - torch.sum(p * delta, dim=-1, keepdim=True)
-    b = torch.amax(d, dim=-1, keepdim=True)
+    pos = p > 0.0
+    delta = torch.where(pos, log_q_f - log_p_f, torch.zeros_like(log_q_f))
+    small = pos & (delta.abs() < 1.0)
+    tiny = pos & (delta.abs() < 1e-2)
+    dc = delta.clamp(-1.0, 1.0)
+    d2 = dc * dc
+    taylor = d2 * (0.5 + dc * (1.0 / 6.0 + dc * (1.0 / 24.0 + dc / 120.0)))
 
-    d_safe = d.clamp(max=20.0)
-    kl_small = torch.log1p(
-        torch.sum(p * torch.expm1(d_safe), dim=-1, keepdim=True).clamp(min=0.0)
-    )
-    kl_large = b + torch.log(
-        torch.sum(p * torch.exp(d - b), dim=-1, keepdim=True).clamp(min=1e-30)
-    )
-    kl = torch.where(b <= 20.0, kl_small, kl_large)
+    term_small = p * torch.where(tiny, taylor, torch.expm1(dc) - dc)
+    term_large = torch.where(pos, q - p - p * delta, q)
+    kl = torch.where(small, term_small, term_large).clamp(min=0.0).sum(dim=-1)
 
-    s = d - kl
-    u = torch.where(torch.abs(s) < 1.0, p * torch.expm1(s.clamp(-1.0, 1.0)), q - p)
+    u = torch.where(small, p * torch.expm1(dc), q - p)
     g = u - q * torch.sum(u, dim=-1, keepdim=True)
 
-  loss = kl.squeeze(-1) + torch.sum(g * (z_s_f - z_s_f.detach()), dim=-1)
+  loss = kl + torch.sum(g * (z_s_f - z_s_f.detach()), dim=-1)
   return loss.mean()
 
 
@@ -176,9 +174,27 @@ def build_oh_sticker_tables() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]
     conj = _comp_perm(_comp_perm(mirror_perm, Cube.actions[a]), mirror_perm)
     assert conj == Cube.actions[Cube.action_mirror[a]], f"Mirror mismatch on action {a}"
 
-  # Rows 0..23: proper rotations; rows 24..47: rotations composed with mirror
-  oh_perms = list(Cube.rotations) + [_comp_perm(r, mirror_perm) for r in Cube.rotations]
-  oh_perms_inv = [_inv_perm(p) for p in oh_perms]
+  # Build all 48 O_h elements and align them directly to Cube.action_transforms[0..47]
+  action_to_idx = {tuple(Cube.actions[a]): a for a in range(18)}
+  oh_candidates = list(Cube.rotations) + [_comp_perm(r, mirror_perm) for r in Cube.rotations]
+  perm_by_act_map = {}
+  for p in oh_candidates:
+    p_inv = _inv_perm(p)
+    act_map = tuple(
+        action_to_idx[_comp_perm(_comp_perm(p, Cube.actions[a]), p_inv)]
+        for a in range(18)
+    )
+    perm_by_act_map[act_map] = (p, p_inv)
+  assert len(perm_by_act_map) == 48, f"Expected 48 unique O_h action maps, got {len(perm_by_act_map)}"
+
+  oh_perms = []
+  oh_perms_inv = []
+  for t in range(48):
+    key = tuple(Cube.action_transforms[t])
+    assert key in perm_by_act_map, f"O_h mismatch: Cube.action_transforms[{t}] not in derived O_h group"
+    p, p_inv = perm_by_act_map[key]
+    oh_perms.append(p)
+    oh_perms_inv.append(p_inv)
 
   non_bt_moves = torch.tensor(
       [[a for a in range(18) if (a // 3) != f] for f in range(6)],
@@ -255,9 +271,9 @@ class GeodeConfig:
   policy_kl_delay_epochs: float = 20.0
   policy_kl_ramp_end_epoch: float = 50.0
   policy_kl_target_ratio_pct: float = 0.03
-  policy_kl_max_weight: float = 10.0
+  policy_kl_max_weight: float = 5.0
   policy_gamma_start: float = 0.10
-  policy_gamma_end: float = 0.0
+  policy_gamma_end: float = 0.05
   policy_gamma_delay_epochs: float = 20.0
   policy_gamma_ramp_end_epoch: float = 50.0
 
@@ -536,23 +552,25 @@ class ResumableAdaptiveRatioSchedule(nn.Module):
     bc = max(1e-12, 1.0 - (self.beta ** n))
     sup_hat = float(self.ema_sup.item()) / bc
     reg_hat = max(float(self.ema_reg.item()) / bc, 1e-8)
-    base_factor = desired_pct / max(1e-5, 1.0 - desired_pct)
-    return min(base_factor * (sup_hat / reg_hat), self.max_weight)
+    return min(desired_pct * (sup_hat / reg_hat), self.max_weight)
 
   def scale_and_cap(
       self,
       sup_loss: torch.Tensor,
       reg_loss: torch.Tensor,
       current_epoch: float,
+      cap_multiplier: float = 2.0,
   ) -> tuple[torch.Tensor, float]:
     self.update(sup_loss.item(), reg_loss.item())
     weight = self.get_weight(current_epoch)
     desired_pct = self.get_desired_pct(current_epoch)
     if weight <= 0.0 or desired_pct <= 0.0:
       return reg_loss.new_zeros(()), 0.0
-    raw_weighted = weight * reg_loss
-    hard_cap = (sup_loss.detach() + 1e-8) * desired_pct
-    return torch.minimum(raw_weighted, hard_cap), weight
+    # Cap the detached scalar multiplier (not the loss tensor) so gradients always flow
+    hard_cap = (sup_loss.detach().item() + 1e-8) * desired_pct * cap_multiplier
+    max_eff_w = hard_cap / max(reg_loss.detach().item(), 1e-8)
+    eff_weight = min(weight, max_eff_w)
+    return eff_weight * reg_loss, eff_weight
 
 
 class AutoDepthCurriculum(nn.Module):
@@ -608,7 +626,7 @@ class AutoDepthCurriculum(nn.Module):
     hard_probs = torch.softmax(norm_loss / max(1e-3, self.temp), dim=0)
     blended = (1.0 - self.alpha) * uniform + self.alpha * hard_probs
     floor = min(self.min_prob, 0.5 / self.num_classes)
-    probs = floor + (1.0 - floor * self.num_classes) * blended
+    probs = blended.clamp(min=floor)
     return probs / probs.sum()
 
 
@@ -722,8 +740,9 @@ class GeodeDataModule(LightningDataModule):
     val_depths = np.empty((n_val,), dtype=np.int64)
     val_descents = np.zeros((n_val,), dtype=np.int64)
 
+    num_val_sym = 48 if self.cfg.use_mirror_symmetries else 24
     p_idxs = rng.integers(0, len(val_paths_np), size=n_val)
-    t_idxs = rng.integers(0, 48, size=n_val)
+    t_idxs = rng.integers(0, num_val_sym, size=n_val)
     inv_flags = rng.integers(0, 2, size=n_val)
     depths_arr = np.arange(n_val, dtype=np.int64) % num_classes
     rng.shuffle(depths_arr)
@@ -1025,6 +1044,7 @@ class GeodePredictor(LightningModule):
     self.register_buffer("clip_rate_ema", torch.tensor(0.0, dtype=torch.float32))
     self.register_buffer("pcgrad_conflict_ema", torch.tensor(0.0, dtype=torch.float32))
     self.register_buffer("grad_ema_steps", torch.tensor(0, dtype=torch.long))
+    self.register_buffer("pcgrad_ema_steps", torch.tensor(0, dtype=torch.long))
 
     # Per-step scratch values bridged between training_step and on_before_optimizer_step
     self._last_pre_clip_norm: float = 0.0
@@ -1369,6 +1389,7 @@ class GeodePredictor(LightningModule):
       self.clip_rate_ema.mul_(b).add_(was_clipped * (1.0 - b))
       if self._last_pcgrad_conflict is not None:
         self.pcgrad_conflict_ema.mul_(b).add_(self._last_pcgrad_conflict * (1.0 - b))
+        self.pcgrad_ema_steps.add_(1)
       self.grad_ema_steps.add_(1)
       self.clip_gradients(optimizer, gradient_clip_val=clip_val, gradient_clip_algorithm="norm")
 
@@ -1561,7 +1582,7 @@ class GeodePredictor(LightningModule):
           pol_loss_raw = fixed_cross_entropy(pol_logits_v_raw.reshape(-1, 18), pol_targets)
           weighted_pol, _ = self.policy_schedule.scale_and_cap(sup_loss, pol_loss_raw, current_epoch)
 
-          if self.cfg.enable_policy_kl:
+          if self.cfg.enable_policy_kl and current_epoch >= self.cfg.policy_kl_delay_epochs:
             align_idx = self.action_transforms[sym_idx].unsqueeze(0).expand(pol_logits_v_raw.size(0), -1, -1)
             p_logits_v = torch.gather(pol_logits_v_raw, dim=2, index=align_idx)  # (B_v, K, 18)
             p_log_q = fixed_log_softmax(p_logits_v, dim=-1)
@@ -1705,7 +1726,10 @@ class GeodePredictor(LightningModule):
         self.log("grad/clip_threshold", self._last_clip_val, on_step=True, on_epoch=False, batch_size=bs)
       if cos_sim is not None:
         self.log("grad/geo_reg_cosine", cos_sim, on_step=False, on_epoch=True, batch_size=bs)
-        self.log("grad/pcgrad_conflict_rate", float(self.pcgrad_conflict_ema.item()) / bc, on_step=False, on_epoch=True, batch_size=bs)
+        n_pc = int(self.pcgrad_ema_steps.item())
+        if n_pc > 0:
+          bc_pc = max(1e-12, 1.0 - (self.cfg.grad_norm_ema_beta ** n_pc))
+          self.log("grad/pcgrad_conflict_rate", float(self.pcgrad_conflict_ema.item()) / bc_pc, on_step=False, on_epoch=True, batch_size=bs)
 
     if self.cfg.enable_auto_depth_curriculum and (batch_idx == 0 or (step_idx % max(1, self.cfg.steps_per_epoch) == 0)):
       p_d = self.depth_curriculum.get_probs()
@@ -1804,11 +1828,14 @@ class GeodePredictor(LightningModule):
       self.log("val/ood_pol_sym_kl", torch.cat(pol_kls_list, dim=0).mean(), on_epoch=True, batch_size=n_ood)
 
   def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
-    """Scrubs legacy nested schedule object from older checkpoints for clean weights_only=True saves."""
+    """Scrubs legacy nested schedule object and backfills new buffers for clean resumes."""
     for sched_sd in checkpoint.get("lr_schedulers", []):
       for fn_state in sched_sd.get("lr_lambdas", []):
         if isinstance(fn_state, dict):
           fn_state.pop("schedule", None)
+    sd = checkpoint.get("state_dict")
+    if isinstance(sd, dict) and "pcgrad_ema_steps" not in sd:
+      sd["pcgrad_ema_steps"] = torch.tensor(0, dtype=torch.long)
 
   def configure_optimizers(self):
     optimizer = AdamW(
@@ -1958,13 +1985,26 @@ def main() -> None:
     else:
       run_dir = args.resume
 
+    if run_dir is not None and os.path.isfile(run_dir):
+      # Convenience: allow passing a .ckpt file inside a run directory
+      parent_dir = os.path.dirname(run_dir)
+      if os.path.exists(os.path.join(parent_dir, "training_plan.json")):
+        ckpt_path = run_dir
+        run_dir = parent_dir
+
     if run_dir is not None and os.path.exists(os.path.join(run_dir, "training_plan.json")):
       cfg = load_training_plan(run_dir)
-      candidate_ckpt = os.path.join(run_dir, "last.ckpt")
-      if os.path.exists(candidate_ckpt):
-        ckpt_path = candidate_ckpt
-      else:
-        print(f"Warning: {candidate_ckpt} not found; starting from epoch 0 using saved plan.")
+      if ckpt_path is None:
+        candidate_ckpt = os.path.join(run_dir, "last.ckpt")
+        if os.path.exists(candidate_ckpt):
+          ckpt_path = candidate_ckpt
+        else:
+          print(f"Warning: {candidate_ckpt} not found; starting from epoch 0 using saved plan.")
+    elif args.resume.lower() != "auto":
+      raise FileNotFoundError(
+          f"Cannot resume: no training_plan.json found at '{args.resume}'. "
+          "Pass a GEODE run directory (or a .ckpt inside it), or use '--resume auto'."
+      )
     else:
       run_dir = None
   else:
