@@ -1,3 +1,4 @@
 pytorch_lightning
 tensorboard
 pygame-ce
+moderngl
