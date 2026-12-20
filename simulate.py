@@ -1329,8 +1329,13 @@ def _pick_checkpoints_gui() -> list[str]:
   root.attributes("-topmost", True)
   paths = filedialog.askopenfilenames(
       initialdir="checkpoints" if os.path.isdir("checkpoints") else ".",
-      title="Select One or More GEODE Checkpoints (.ckpt)",
-      filetypes=[("GEODE Checkpoints", "*.ckpt"), ("All Files", "*.*")],
+      title="Select One or More GEODE Models (.ckpt or .pt)",
+      filetypes=[
+          ("GEODE Models (*.ckpt, *.pt)", "*.ckpt *.pt"),
+          ("Lightning Checkpoints (*.ckpt)", "*.ckpt"),
+          ("Shrunk Models (*.pt)", "*.pt"),
+          ("All Files", "*.*"),
+      ],
   )
   root.destroy()
   return list(paths)

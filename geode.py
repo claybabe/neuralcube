@@ -2013,7 +2013,32 @@ class ProgressTrackerCallback(Callback):
 # ==============================================================================
 
 def load_geode_model(ckpt_path: str, device: str = "cpu") -> GeodePredictor:
-  """Loads a trained GEODE checkpoint ready for inference (48-fold O_h consensus)."""
+  """Loads a full Lightning .ckpt OR a shrunk geode_shrunk_v1 .pt model ready for inference."""
+  shrunk_payload: dict[str, Any] | None = None
+  try:
+    candidate = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    if isinstance(candidate, dict) and candidate.get("format") == "geode_shrunk_v1":
+      shrunk_payload = candidate
+    else:
+      del candidate
+  except Exception:
+    shrunk_payload = None
+
+  if shrunk_payload is not None:
+    cfg = GeodeConfig.from_dict(shrunk_payload["cfg"])
+    # Skip allocating the unused training-only EMA network during inference
+    cfg.enable_bellman_plus = False
+    model = GeodePredictor(cfg=cfg)
+    raw_sd = shrunk_payload["state_dict"]
+    sd_fp32 = {
+        k: (v.float() if isinstance(v, torch.Tensor) and v.is_floating_point() else v)
+        for k, v in raw_sd.items()
+    }
+    model.network.load_state_dict(sd_fp32, strict=True)
+    model.to(device)
+    model.eval()
+    return model
+
   model = GeodePredictor.load_from_checkpoint(ckpt_path, map_location=device, strict=False)
   model.to(device)
   model.eval()
