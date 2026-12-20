@@ -6,7 +6,7 @@ import heapq
 import math
 import time
 from abc import ABC, abstractmethod
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Sequence
 
@@ -124,6 +124,57 @@ def _one_hot_policy(actions: Sequence[int]) -> np.ndarray:
   for i, a in enumerate(actions):
     pol[i, int(a)] = 1.0
   return pol
+
+
+_BFS_SHELL_CACHE: OrderedDict[
+    tuple[bytes, int],
+    tuple[dict[bytes, tuple[bytes | None, int, int]], list[np.ndarray], list[bytes], list[int]],
+] = OrderedDict()
+_BFS_SHELL_CACHE_MAX = 4
+
+
+def _get_bfs_shell(
+    root: np.ndarray,
+    max_depth: int,
+) -> tuple[dict[bytes, tuple[bytes | None, int, int]], list[np.ndarray], list[bytes], list[int]]:
+  """Builds or fetches an exact BFS sphere around `root` up to `max_depth` (0 GPU evals)."""
+  depth = max(0, int(max_depth))
+  root_arr = as_state_u8(root)
+  root_key = root_arr.tobytes()
+  cache_key = (root_key, depth)
+  cached = _BFS_SHELL_CACHE.get(cache_key)
+  if cached is not None:
+    _BFS_SHELL_CACHE.move_to_end(cache_key)
+    return cached
+
+  visited: dict[bytes, tuple[bytes | None, int, int]] = {root_key: (None, -1, 0)}
+  frontier_states: list[np.ndarray] = [root_arr.copy()]
+  frontier_keys: list[bytes] = [root_key]
+  frontier_faces: list[int] = [-1]
+
+  for d in range(1, depth + 1):
+    nbrs_all = expand_neighbors(np.stack(frontier_states, axis=0))
+    nxt_states: list[np.ndarray] = []
+    nxt_keys: list[bytes] = []
+    nxt_faces: list[int] = []
+    for i, (pk, pf) in enumerate(zip(frontier_keys, frontier_faces)):
+      acts = NON_BT_MOVES_NP[pf] if pf >= 0 else range(18)
+      for a_raw in acts:
+        a = int(a_raw)
+        ns = nbrs_all[i, a]
+        nk = ns.tobytes()
+        if nk not in visited:
+          visited[nk] = (pk, a, d)
+          nxt_states.append(ns)
+          nxt_keys.append(nk)
+          nxt_faces.append(a // 3)
+    frontier_states, frontier_keys, frontier_faces = nxt_states, nxt_keys, nxt_faces
+
+  result = (visited, frontier_states, frontier_keys, frontier_faces)
+  _BFS_SHELL_CACHE[cache_key] = result
+  if len(_BFS_SHELL_CACHE) > _BFS_SHELL_CACHE_MAX:
+    _BFS_SHELL_CACHE.popitem(last=False)
+  return result
 
 
 def _reconstruct_path(visited: dict[bytes, tuple[bytes | None, int, int]], end_key: bytes) -> list[int]:
@@ -540,7 +591,7 @@ class BlendedGreedySolver(_TrajectoryGreedyBase):
 
 @register_solver("beam")
 class BeamSearchSolver(BaseSolver):
-  """Batched GPU Beam Search with deduplication and optional policy blending."""
+  """Batched GPU Beam Search with deduplication, optional policy blending, and optional BFS target shell."""
 
   def __init__(
       self,
@@ -551,6 +602,7 @@ class BeamSearchSolver(BaseSolver):
       quantile_q: float = 0.25,
       policy_weight: float = 0.0,
       top_k_policy: int | None = None,
+      target_shell_depth: int = 0,
   ):
     self.beam_width = max(1, int(beam_width))
     self.sym_views = sym_views
@@ -558,6 +610,7 @@ class BeamSearchSolver(BaseSolver):
     self.quantile_q = float(quantile_q)
     self.policy_weight = float(policy_weight)
     self.top_k_policy = None if top_k_policy is None else max(1, min(18, int(top_k_policy)))
+    self.target_shell_depth = max(0, int(target_shell_depth))
 
   def iter_steps(
       self,
@@ -583,6 +636,19 @@ class BeamSearchSolver(BaseSolver):
       )
       return
 
+    shell_visited: dict[bytes, tuple[bytes | None, int, int]] | None = None
+    if self.target_shell_depth > 0:
+      shell_visited, _, _, _ = _get_bfs_shell(frame.target, self.target_shell_depth)
+      if s_key in shell_visited:
+        sol_path = invert_word(_reconstruct_path(shell_visited, s_key))
+        cur_eval = evaluator.evaluate(frame.target, target=frame, sym_views=self.sym_views, return_diagnostics=emit_internals) if emit_internals else None
+        yield StepSnapshot(
+            step=0, active_state=frame.target.copy(), target_state=frame.target.copy(),
+            eval_out=cur_eval, path_so_far=sol_path, done=True, solved=True, status="solved",
+            metrics={"nodes_expanded": 0, "states_evaluated": 1 if emit_internals else 0, "best_ev": 0.0, "elapsed_ms": (time.perf_counter() - t0) * 1000.0},
+        )
+        return
+
     visited: dict[bytes, tuple[bytes | None, int, int]] = {s_key: (None, -1, 0)}
     frontier_states, frontier_keys, frontier_faces = [s], [s_key], [-1]
     frontier_pols: np.ndarray | None = None
@@ -603,6 +669,9 @@ class BeamSearchSolver(BaseSolver):
       nodes_expanded += len(frontier_states)
 
       cand_states, cand_keys, cand_faces, cand_log_pols = [], [], [], []
+      best_hit_key: bytes | None = None
+      best_hit_len = 10**9
+
       for i, (p_key, p_face) in enumerate(zip(frontier_keys, frontier_faces)):
         if self.top_k_policy is not None and frontier_pols is not None:
           row_p = frontier_pols[i].copy()
@@ -621,20 +690,30 @@ class BeamSearchSolver(BaseSolver):
           if nk in visited:
             continue
           visited[nk] = (p_key, a, depth)
-          if nk == frame.target_key:
-            sol_path = _reconstruct_path(visited, nk)
-            cur_eval = evaluator.evaluate(ns, target=frame, sym_views=self.sym_views, return_diagnostics=emit_internals) if emit_internals else None
-            yield StepSnapshot(
-                step=depth, active_state=ns.copy(), target_state=frame.target.copy(),
-                eval_out=cur_eval, chosen_action=a, path_so_far=sol_path,
-                done=True, solved=True, status="solved",
-                metrics={"nodes_expanded": nodes_expanded, "states_evaluated": states_evaluated, "frontier_size": len(frontier_states), "best_ev": 0.0, "elapsed_ms": (time.perf_counter() - t0) * 1000.0},
-            )
-            return
+          if shell_visited is not None:
+            if nk in shell_visited:
+              tot = depth + shell_visited[nk][2]
+              if tot < best_hit_len:
+                best_hit_len, best_hit_key = tot, nk
+          elif nk == frame.target_key:
+            best_hit_len, best_hit_key = depth, nk
           cand_states.append(ns)
           cand_keys.append(nk)
           cand_faces.append(a // 3)
           cand_log_pols.append(math.log(max(float(frontier_pols[i, a]), 1e-6)) if (self.policy_weight > 0.0 and frontier_pols is not None) else 0.0)
+
+      if best_hit_key is not None:
+        sol_path = _reconstruct_path(visited, best_hit_key)
+        if shell_visited is not None:
+          sol_path = sol_path + invert_word(_reconstruct_path(shell_visited, best_hit_key))
+        cur_eval = evaluator.evaluate(frame.target, target=frame, sym_views=self.sym_views, return_diagnostics=emit_internals) if emit_internals else None
+        yield StepSnapshot(
+            step=depth, active_state=frame.target.copy(), target_state=frame.target.copy(),
+            eval_out=cur_eval, chosen_action=sol_path[-1] if sol_path else None, path_so_far=sol_path,
+            done=True, solved=True, status="solved",
+            metrics={"nodes_expanded": nodes_expanded, "states_evaluated": states_evaluated, "frontier_size": len(frontier_states), "best_ev": 0.0, "elapsed_ms": (time.perf_counter() - t0) * 1000.0},
+        )
+        return
 
       if not cand_states:
         break
@@ -678,9 +757,13 @@ class BeamSearchSolver(BaseSolver):
 @register_solver("bi_beam")
 class BidirectionalBeamSolver(BaseSolver):
   """
-  Meet-in-the-middle Bidirectional Beam Search using dual TargetFrames:
-    Forward frontier:  S -> TargetFrame(T)
-    Backward frontier: T -> TargetFrame(S)
+  Asymmetric Meet-in-the-Middle Bidirectional Beam Search:
+    1. Builds (or fetches cached) exact BFS target sphere around T up to `target_shell_depth`
+       (default 3 => 3,502 states, ~6 ms CPU, 0 GPU evals, 100% coverage near T).
+    2. Optionally expands `bwd_beam_steps` guided backward layers from the shell toward S
+       using TargetFrame(S) to catch mid-depth collisions early.
+    3. Runs a full-budget forward beam from S aiming at TargetFrame(T) until any node collides
+       with either the guided backward funnel or the 100%-complete target sphere.
   """
 
   def __init__(
@@ -690,11 +773,17 @@ class BidirectionalBeamSolver(BaseSolver):
       sym_views: int | None = 4,
       heuristic: str = "ev",
       quantile_q: float = 0.25,
+      target_shell_depth: int = 3,
+      bwd_beam_steps: int = 2,
+      policy_weight: float = 0.0,
   ):
     self.beam_width = max(1, int(beam_width))
     self.sym_views = sym_views
     self.heuristic = heuristic
     self.quantile_q = float(quantile_q)
+    self.target_shell_depth = max(0, int(target_shell_depth))
+    self.bwd_beam_steps = max(0, int(bwd_beam_steps))
+    self.policy_weight = float(policy_weight)
 
   def iter_steps(
       self,
@@ -702,7 +791,7 @@ class BidirectionalBeamSolver(BaseSolver):
       target: TargetFrame | np.ndarray | Sequence[int] | None,
       evaluator: CubeEvaluator,
       *,
-      max_steps: int = 30,
+      max_steps: int = 32,
       max_nodes: int = 200_000,
       emit_internals: bool = False,
       record_training_data: bool = False,
@@ -722,83 +811,158 @@ class BidirectionalBeamSolver(BaseSolver):
       )
       return
 
-    fwd_visited: dict[bytes, tuple[bytes | None, int, int]] = {s_key: (None, -1, 0)}
-    bwd_visited: dict[bytes, tuple[bytes | None, int, int]] = {t_key: (None, -1, 0)}
-    fwd_states, fwd_keys, fwd_faces = [s], [s_key], [-1]
-    bwd_states, bwd_keys, bwd_faces = [t], [t_key], [-1]
-    fwd_depth, bwd_depth = 0, 0
-    fwd_best_ev, bwd_best_ev = 20.0, 20.0
-    best_fwd_state, best_fwd_key = s, s_key
     nodes_expanded, states_evaluated = 0, 0
 
-    for step in range(1, int(max_steps) + 1):
-      if nodes_expanded >= max_nodes or (not fwd_states and not bwd_states):
-        break
+    # Phase 1: Exact BFS target sphere around T (cached across solves sharing target T)
+    shell_vis, bwd_states, bwd_keys, bwd_faces = _get_bfs_shell(t, self.target_shell_depth)
+    bwd_depth = self.target_shell_depth
+    if s_key in shell_vis:
+      full_path = invert_word(_reconstruct_path(shell_vis, s_key))
+      cur_eval = evaluator.evaluate(t, target=fwd_frame, sym_views=self.sym_views, return_diagnostics=emit_internals) if emit_internals else None
+      yield StepSnapshot(
+          step=0, active_state=t.copy(), target_state=t.copy(),
+          eval_out=cur_eval, path_so_far=full_path, done=True, solved=True, status="solved",
+          metrics={"nodes_expanded": 0, "states_evaluated": 1 if emit_internals else 0, "bwd_depth": float(bwd_depth), "best_ev": 0.0, "elapsed_ms": (time.perf_counter() - t0) * 1000.0},
+      )
+      return
 
-      expand_fwd = (step % 2 == 1 and bool(fwd_states)) or (not bwd_states)
-      if expand_fwd:
-        fwd_depth += 1
-        cur_states, cur_keys, cur_faces = fwd_states, fwd_keys, fwd_faces
-        own_visited, other_visited, cur_frame, cur_depth = fwd_visited, bwd_visited, fwd_frame, fwd_depth
-      else:
+    bwd_visited = dict(shell_vis) if self.bwd_beam_steps > 0 else shell_vis
+    bwd_best_ev = 20.0
+
+    # Phase 2: Optional guided backward beam layers from T's shell toward S
+    if self.bwd_beam_steps > 0 and bwd_states:
+      if len(bwd_states) > self.beam_width:
+        b0_out = evaluator.evaluate(np.stack(bwd_states, axis=0), target=bwd_frame, sym_views=self.sym_views, return_policy=False)
+        states_evaluated += len(bwd_states)
+        b0_evs = _extract_heuristic(b0_out, self.heuristic, self.quantile_q)
+        top0 = np.argpartition(b0_evs, self.beam_width - 1)[: self.beam_width]
+        top0 = top0[np.argsort(b0_evs[top0])]
+        bwd_states = [bwd_states[int(j)] for j in top0]
+        bwd_keys = [bwd_keys[int(j)] for j in top0]
+        bwd_faces = [bwd_faces[int(j)] for j in top0]
+        bwd_best_ev = float(b0_evs[int(top0[0])])
+
+      for _bstep in range(self.bwd_beam_steps):
+        if not bwd_states or nodes_expanded >= max_nodes:
+          break
         bwd_depth += 1
-        cur_states, cur_keys, cur_faces = bwd_states, bwd_keys, bwd_faces
-        own_visited, other_visited, cur_frame, cur_depth = bwd_visited, fwd_visited, bwd_frame, bwd_depth
+        nbrs_b = expand_neighbors(np.stack(bwd_states, axis=0))
+        nodes_expanded += len(bwd_states)
+        c_states, c_keys, c_faces = [], [], []
+        for i, (pk, pf) in enumerate(zip(bwd_keys, bwd_faces)):
+          acts = NON_BT_MOVES_NP[pf] if pf >= 0 else range(18)
+          for a_raw in acts:
+            a = int(a_raw)
+            ns = nbrs_b[i, a]
+            nk = ns.tobytes()
+            if nk in bwd_visited:
+              continue
+            bwd_visited[nk] = (pk, a, bwd_depth)
+            if nk == s_key:
+              full_path = invert_word(_reconstruct_path(bwd_visited, s_key))
+              cur_eval = evaluator.evaluate(t, target=fwd_frame, sym_views=self.sym_views, return_diagnostics=emit_internals) if emit_internals else None
+              yield StepSnapshot(
+                  step=0, active_state=t.copy(), target_state=t.copy(),
+                  eval_out=cur_eval, path_so_far=full_path, done=True, solved=True, status="solved",
+                  metrics={"nodes_expanded": nodes_expanded, "states_evaluated": states_evaluated, "bwd_depth": float(bwd_depth), "best_ev": 0.0, "elapsed_ms": (time.perf_counter() - t0) * 1000.0},
+              )
+              return
+            c_states.append(ns)
+            c_keys.append(nk)
+            c_faces.append(a // 3)
 
-      nbrs_all = expand_neighbors(np.stack(cur_states, axis=0))
-      nodes_expanded += len(cur_states)
+        if not c_states:
+          break
+        if _bstep + 1 < self.bwd_beam_steps:
+          b_out = evaluator.evaluate(np.stack(c_states, axis=0), target=bwd_frame, sym_views=self.sym_views, return_policy=False)
+          states_evaluated += len(c_states)
+          b_evs = _extract_heuristic(b_out, self.heuristic, self.quantile_q)
+          k_keep = min(self.beam_width, len(c_states))
+          top_b = np.argpartition(b_evs, k_keep - 1)[:k_keep] if k_keep < len(c_states) else np.arange(len(c_states))
+          top_b = top_b[np.argsort(b_evs[top_b])]
+          bwd_states = [c_states[int(j)] for j in top_b]
+          bwd_keys = [c_keys[int(j)] for j in top_b]
+          bwd_faces = [c_faces[int(j)] for j in top_b]
+          bwd_best_ev = float(b_evs[int(top_b[0])])
 
-      cand_states, cand_keys, cand_faces = [], [], []
+    # Phase 3: Full-budget forward beam from S into bwd_visited (shell + guided backward funnel)
+    fwd_visited: dict[bytes, tuple[bytes | None, int, int]] = {s_key: (None, -1, 0)}
+    fwd_states, fwd_keys, fwd_faces = [s], [s_key], [-1]
+    fwd_pols: np.ndarray | None = None
+    need_policy = self.policy_weight > 0.0
+    if need_policy:
+      r_out = evaluator.evaluate(s, target=fwd_frame, sym_views=self.sym_views, return_policy=True)
+      states_evaluated += 1
+      if r_out.policy_probs is not None:
+        fwd_pols = r_out.policy_probs.detach().cpu().numpy().astype(np.float32)
+
+    best_fwd_state, best_fwd_key, fwd_best_ev = s, s_key, 20.0
+    fwd_depth = 0
+
+    for step in range(1, int(max_steps) + 1):
+      if not fwd_states or nodes_expanded >= max_nodes:
+        break
+      fwd_depth = step
+      nbrs_all = expand_neighbors(np.stack(fwd_states, axis=0))
+      nodes_expanded += len(fwd_states)
+
+      cand_states, cand_keys, cand_faces, cand_log_pols = [], [], [], []
       best_meet_key: bytes | None = None
       best_meet_len = 10**9
 
-      for i, (p_key, p_face) in enumerate(zip(cur_keys, cur_faces)):
+      for i, (p_key, p_face) in enumerate(zip(fwd_keys, fwd_faces)):
         valid_acts = NON_BT_MOVES_NP[p_face] if p_face >= 0 else range(18)
         for a_raw in valid_acts:
           a = int(a_raw)
           ns = nbrs_all[i, a]
           nk = ns.tobytes()
-          if nk in own_visited:
+          if nk in fwd_visited:
             continue
-          own_visited[nk] = (p_key, a, cur_depth)
-          if nk in other_visited:
-            total_len = cur_depth + other_visited[nk][2]
+          fwd_visited[nk] = (p_key, a, fwd_depth)
+          if nk in bwd_visited:
+            total_len = fwd_depth + bwd_visited[nk][2]
             if total_len < best_meet_len:
               best_meet_len, best_meet_key = total_len, nk
           cand_states.append(ns)
           cand_keys.append(nk)
           cand_faces.append(a // 3)
+          cand_log_pols.append(math.log(max(float(fwd_pols[i, a]), 1e-6)) if (need_policy and fwd_pols is not None) else 0.0)
 
       if best_meet_key is not None:
         full_path = _reconstruct_path(fwd_visited, best_meet_key) + invert_word(_reconstruct_path(bwd_visited, best_meet_key))
         cur_eval = evaluator.evaluate(t, target=fwd_frame, sym_views=self.sym_views, return_diagnostics=emit_internals) if emit_internals else None
         yield StepSnapshot(
             step=step, active_state=t.copy(), target_state=t.copy(),
-            eval_out=cur_eval, path_so_far=full_path, done=True, solved=True, status="solved",
-            metrics={"nodes_expanded": nodes_expanded, "states_evaluated": states_evaluated, "fwd_depth": float(fwd_depth), "bwd_depth": float(bwd_depth), "best_ev": 0.0, "elapsed_ms": (time.perf_counter() - t0) * 1000.0},
+            eval_out=cur_eval, chosen_action=full_path[-1] if full_path else None, path_so_far=full_path,
+            done=True, solved=True, status="solved",
+            metrics={
+                "nodes_expanded": nodes_expanded, "states_evaluated": states_evaluated,
+                "fwd_depth": float(fwd_depth), "bwd_depth": float(bwd_visited[best_meet_key][2]),
+                "bwd_visited": float(len(bwd_visited)), "best_ev": 0.0,
+                "elapsed_ms": (time.perf_counter() - t0) * 1000.0,
+            },
         )
         return
 
-      if cand_states:
-        c_out = evaluator.evaluate(np.stack(cand_states, axis=0), target=cur_frame, sym_views=self.sym_views, return_policy=False)
-        states_evaluated += len(cand_states)
-        evs = _extract_heuristic(c_out, self.heuristic, self.quantile_q)
-        k_keep = min(self.beam_width, len(cand_states))
-        top_idx = np.argpartition(evs, k_keep - 1)[:k_keep] if k_keep < len(cand_states) else np.arange(len(cand_states))
-        top_idx = top_idx[np.argsort(evs[top_idx])]
-        next_states = [cand_states[int(j)] for j in top_idx]
-        next_keys = [cand_keys[int(j)] for j in top_idx]
-        next_faces = [cand_faces[int(j)] for j in top_idx]
-        side_best_ev = float(evs[int(top_idx[0])])
-      else:
-        next_states, next_keys, next_faces, side_best_ev = [], [], [], 20.0
+      if not cand_states:
+        break
 
-      if expand_fwd:
-        fwd_states, fwd_keys, fwd_faces, fwd_best_ev = next_states, next_keys, next_faces, side_best_ev
-        if fwd_states:
-          best_fwd_state, best_fwd_key = fwd_states[0], fwd_keys[0]
-      else:
-        bwd_states, bwd_keys, bwd_faces, bwd_best_ev = next_states, next_keys, next_faces, side_best_ev
+      c_out = evaluator.evaluate(np.stack(cand_states, axis=0), target=fwd_frame, sym_views=self.sym_views, return_policy=need_policy)
+      states_evaluated += len(cand_states)
+      evs = _extract_heuristic(c_out, self.heuristic, self.quantile_q)
+      scores = evs - self.policy_weight * np.asarray(cand_log_pols, dtype=np.float32)
+
+      k_keep = min(self.beam_width, len(cand_states))
+      top_idx = np.argpartition(scores, k_keep - 1)[:k_keep] if k_keep < len(cand_states) else np.arange(len(cand_states))
+      top_idx = top_idx[np.argsort(scores[top_idx])]
+
+      fwd_states = [cand_states[int(j)] for j in top_idx]
+      fwd_keys = [cand_keys[int(j)] for j in top_idx]
+      fwd_faces = [cand_faces[int(j)] for j in top_idx]
+      fwd_pols = c_out.policy_probs.detach().cpu().numpy().astype(np.float32)[top_idx] if (need_policy and c_out.policy_probs is not None) else None
+
+      best_idx = int(top_idx[0])
+      best_fwd_state, best_fwd_key, fwd_best_ev = cand_states[best_idx], cand_keys[best_idx], float(evs[best_idx])
 
       done = (step == int(max_steps)) or (nodes_expanded >= max_nodes)
       cur_eval = evaluator.evaluate(best_fwd_state, target=fwd_frame, sym_views=self.sym_views, return_diagnostics=emit_internals) if emit_internals else None
@@ -806,13 +970,19 @@ class BidirectionalBeamSolver(BaseSolver):
           step=step, active_state=best_fwd_state.copy(), target_state=t.copy(),
           eval_out=cur_eval, path_so_far=_reconstruct_path(fwd_visited, best_fwd_key),
           done=done, solved=False, status="budget_hit" if done else "running",
-          metrics={"nodes_expanded": nodes_expanded, "states_evaluated": states_evaluated, "fwd_depth": float(fwd_depth), "bwd_depth": float(bwd_depth), "fwd_best_ev": fwd_best_ev, "bwd_best_ev": bwd_best_ev, "best_ev": min(fwd_best_ev, bwd_best_ev), "elapsed_ms": (time.perf_counter() - t0) * 1000.0},
+          metrics={
+              "nodes_expanded": nodes_expanded, "states_evaluated": states_evaluated,
+              "fwd_depth": float(fwd_depth), "bwd_depth": float(bwd_depth),
+              "bwd_visited": float(len(bwd_visited)), "fwd_best_ev": fwd_best_ev,
+              "bwd_best_ev": bwd_best_ev, "best_ev": fwd_best_ev,
+              "elapsed_ms": (time.perf_counter() - t0) * 1000.0,
+          },
       )
       if done:
         return
 
     yield StepSnapshot(
-        step=fwd_depth + bwd_depth, active_state=best_fwd_state.copy(), target_state=t.copy(),
+        step=fwd_depth, active_state=best_fwd_state.copy(), target_state=t.copy(),
         path_so_far=_reconstruct_path(fwd_visited, best_fwd_key),
         done=True, solved=False, status="stalled",
         metrics={"nodes_expanded": nodes_expanded, "states_evaluated": states_evaluated, "elapsed_ms": (time.perf_counter() - t0) * 1000.0},
@@ -826,17 +996,19 @@ class BatchWeightedAStarSolver(BaseSolver):
   def __init__(
       self,
       *,
-      batch_size: int = 256,
-      heuristic_weight: float = 1.25,
+      batch_size: int = 512,
+      heuristic_weight: float = 3.0,
       sym_views: int | None = 4,
       heuristic: str = "ev",
       quantile_q: float = 0.25,
+      target_shell_depth: int = 0,
   ):
     self.batch_size = max(1, int(batch_size))
     self.heuristic_weight = float(heuristic_weight)
     self.sym_views = sym_views
     self.heuristic = heuristic
     self.quantile_q = float(quantile_q)
+    self.target_shell_depth = max(0, int(target_shell_depth))
 
   def iter_steps(
       self,
@@ -861,6 +1033,19 @@ class BatchWeightedAStarSolver(BaseSolver):
           metrics={"nodes_expanded": 0, "states_evaluated": 1 if emit_internals else 0, "elapsed_ms": 0.0},
       )
       return
+
+    shell_visited: dict[bytes, tuple[bytes | None, int, int]] | None = None
+    if self.target_shell_depth > 0:
+      shell_visited, _, _, _ = _get_bfs_shell(frame.target, self.target_shell_depth)
+      if s_key in shell_visited:
+        sol_path = invert_word(_reconstruct_path(shell_visited, s_key))
+        cur_eval = evaluator.evaluate(frame.target, target=frame, sym_views=self.sym_views, return_diagnostics=emit_internals) if emit_internals else None
+        yield StepSnapshot(
+            step=0, active_state=frame.target.copy(), target_state=frame.target.copy(),
+            eval_out=cur_eval, path_so_far=sol_path, done=True, solved=True, status="solved",
+            metrics={"nodes_expanded": 0, "states_evaluated": 1 if emit_internals else 0, "best_ev": 0.0, "elapsed_ms": (time.perf_counter() - t0) * 1000.0},
+        )
+        return
 
     root_h = float(_extract_heuristic(evaluator.evaluate(s, target=frame, sym_views=self.sym_views, return_policy=False), self.heuristic, self.quantile_q)[0])
     visited: dict[bytes, tuple[bytes | None, int, int]] = {s_key: (None, -1, 0)}
@@ -891,6 +1076,8 @@ class BatchWeightedAStarSolver(BaseSolver):
       nbrs_all = expand_neighbors(np.stack(pop_states, axis=0))
       nodes_expanded += len(pop_states)
       cand_states, cand_keys, cand_gs, cand_faces = [], [], [], []
+      best_hit_key: bytes | None = None
+      best_hit_len = 10**9
 
       for i, (p_key, p_g, p_face) in enumerate(zip(pop_keys, pop_gs, pop_faces)):
         ng = p_g + 1
@@ -903,20 +1090,31 @@ class BatchWeightedAStarSolver(BaseSolver):
           if prev is not None and prev[2] <= ng:
             continue
           visited[nk] = (p_key, a, ng)
-          if nk == frame.target_key:
-            sol_path = _reconstruct_path(visited, nk)
-            cur_eval = evaluator.evaluate(ns, target=frame, sym_views=self.sym_views, return_diagnostics=emit_internals) if emit_internals else None
-            yield StepSnapshot(
-                step=it, active_state=ns.copy(), target_state=frame.target.copy(),
-                eval_out=cur_eval, chosen_action=a, path_so_far=sol_path,
-                done=True, solved=True, status="solved",
-                metrics={"nodes_expanded": nodes_expanded, "states_evaluated": states_evaluated, "open_size": float(len(heap)), "best_ev": 0.0, "elapsed_ms": (time.perf_counter() - t0) * 1000.0},
-            )
-            return
+          if shell_visited is not None:
+            if nk in shell_visited:
+              tot = ng + shell_visited[nk][2]
+              if tot < best_hit_len:
+                best_hit_len, best_hit_key = tot, nk
+          elif nk == frame.target_key:
+            if ng < best_hit_len:
+              best_hit_len, best_hit_key = ng, nk
           cand_states.append(ns)
           cand_keys.append(nk)
           cand_gs.append(ng)
           cand_faces.append(a // 3)
+
+      if best_hit_key is not None:
+        sol_path = _reconstruct_path(visited, best_hit_key)
+        if shell_visited is not None:
+          sol_path = sol_path + invert_word(_reconstruct_path(shell_visited, best_hit_key))
+        cur_eval = evaluator.evaluate(frame.target, target=frame, sym_views=self.sym_views, return_diagnostics=emit_internals) if emit_internals else None
+        yield StepSnapshot(
+            step=it, active_state=frame.target.copy(), target_state=frame.target.copy(),
+            eval_out=cur_eval, chosen_action=sol_path[-1] if sol_path else None, path_so_far=sol_path,
+            done=True, solved=True, status="solved",
+            metrics={"nodes_expanded": nodes_expanded, "states_evaluated": states_evaluated, "open_size": float(len(heap)), "best_ev": 0.0, "elapsed_ms": (time.perf_counter() - t0) * 1000.0},
+        )
+        return
 
       if cand_states:
         c_out = evaluator.evaluate(np.stack(cand_states, axis=0), target=frame, sym_views=self.sym_views, return_policy=False)
@@ -947,7 +1145,7 @@ class BatchWeightedAStarSolver(BaseSolver):
 
 class _MCTSNode:
   __slots__ = ("state", "state_key", "parent", "action_from_parent", "last_face",
-               "v_init", "priors", "N", "W", "children", "expanded")
+               "v_init", "priors", "N", "W", "M", "inflight", "children", "expanded")
 
   def __init__(self, state: np.ndarray, parent: "_MCTSNode | None" = None, action_from_parent: int = -1):
     self.state = state
@@ -959,35 +1157,49 @@ class _MCTSNode:
     self.priors: np.ndarray = np.full(18, 1.0 / 18.0, dtype=np.float32)
     self.N: np.ndarray = np.zeros(18, dtype=np.int32)
     self.W: np.ndarray = np.zeros(18, dtype=np.float64)
+    self.M: np.ndarray = np.full(18, -1e9, dtype=np.float64)
+    self.inflight: np.ndarray = np.zeros(18, dtype=np.int32)
     self.children: dict[int, _MCTSNode] = {}
     self.expanded: bool = False
 
 
 @register_solver("mcts")
 class MCTSSolver(BaseSolver):
-  """AlphaZero-style PUCT MCTS with virtual-loss batched leaf eval and subtree reuse."""
+  """
+  Single-player AlphaZero PUCT MCTS with:
+    - Deterministic max-value (or mix/mean) backups so dead-end exploration never ruins a winning branch
+    - Clean in-flight virtual-loss counters (never corrupts W or M)
+    - Cached winning-suffix playback once any simulation discovers the target (or optional BFS shell)
+    - Root loop protection to prevent 2-cycles on deep outer-shell states
+  """
 
   def __init__(
       self,
       *,
       sims_per_move: int = 128,
-      batch_leaves: int = 16,
+      batch_leaves: int = 32,
       c_puct: float = 1.5,
       virtual_loss: float = 1.0,
+      backup_mode: str = "max",
       sym_views: int | None = 4,
       root_sym_views: int | None = 12,
+      target_shell_depth: int = 2,
       temperature: float = 0.0,
       dirichlet_alpha: float = 0.0,
       dirichlet_eps: float = 0.25,
       max_rollout_depth: int = 24,
       seed: int | None = None,
   ):
+    if backup_mode not in ("max", "mix", "mean"):
+      raise ValueError(f"Unknown backup_mode '{backup_mode}'. Use 'max', 'mix', or 'mean'.")
     self.sims_per_move = max(1, int(sims_per_move))
     self.batch_leaves = max(1, int(batch_leaves))
     self.c_puct = float(c_puct)
     self.virtual_loss = float(virtual_loss)
+    self.backup_mode = backup_mode
     self.sym_views = sym_views
     self.root_sym_views = root_sym_views
+    self.target_shell_depth = max(0, int(target_shell_depth))
     self.temperature = float(temperature)
     self.dirichlet_alpha = float(dirichlet_alpha)
     self.dirichlet_eps = float(dirichlet_eps)
@@ -1003,13 +1215,38 @@ class MCTSSolver(BaseSolver):
     node.priors = (p / s) if s > 1e-8 else np.full(18, 1.0 / 18.0, dtype=np.float32)
     node.expanded = True
 
+  def _action_q(self, node: _MCTSNode) -> np.ndarray:
+    has_n = node.N > 0
+    mean_q = np.where(has_n, node.W / np.maximum(node.N, 1), node.v_init - 1.0)
+    if self.backup_mode == "mean":
+      return mean_q
+    max_q = np.where(has_n, node.M, node.v_init - 1.0)
+    if self.backup_mode == "max":
+      return max_q
+    return 0.5 * max_q + 0.5 * mean_q
+
   def _select_action(self, node: _MCTSNode) -> int:
-    sqrt_n = math.sqrt(float(node.N.sum()) + 1.0)
-    q_vals = np.where(node.N > 0, node.W / np.maximum(node.N, 1), node.v_init - 1.0)
-    scores = (q_vals - node.v_init) + self.c_puct * node.priors * (sqrt_n / (1.0 + node.N))
+    n_eff = node.N + node.inflight
+    sqrt_n = math.sqrt(float(n_eff.sum()) + 1.0)
+    q_vals = self._action_q(node)
+    scores = (
+        (q_vals - node.v_init)
+        + self.c_puct * node.priors * (sqrt_n / (1.0 + n_eff))
+        - self.virtual_loss * node.inflight
+    )
     if node.last_face >= 0:
       scores[3 * node.last_face : 3 * node.last_face + 3] = -1e9
     return int(np.argmax(scores))
+
+  def _backup_trace(self, trace: list[tuple[_MCTSNode, int]], leaf_v: float) -> None:
+    v = float(leaf_v)
+    for nd, act in reversed(trace):
+      v -= 1.0
+      nd.inflight[act] -= 1
+      nd.N[act] += 1
+      nd.W[act] += v
+      if v > nd.M[act]:
+        nd.M[act] = v
 
   def iter_steps(
       self,
@@ -1024,6 +1261,7 @@ class MCTSSolver(BaseSolver):
   ) -> Iterator[StepSnapshot]:
     s, frame = _resolve_frame(start, target)
     t0 = time.perf_counter()
+    s_key = s.tobytes()
 
     if frame.matches(s):
       cur_eval = evaluator.evaluate(s, target=frame, sym_views=self.root_sym_views, return_diagnostics=emit_internals) if emit_internals else None
@@ -1033,6 +1271,13 @@ class MCTSSolver(BaseSolver):
           metrics={"nodes_expanded": 0, "states_evaluated": 1 if emit_internals else 0, "elapsed_ms": 0.0},
       )
       return
+
+    shell_visited: dict[bytes, tuple[bytes | None, int, int]] | None = None
+    planned_suffix: list[int] | None = None
+    if self.target_shell_depth > 0:
+      shell_visited, _, _, _ = _get_bfs_shell(frame.target, self.target_shell_depth)
+      if s_key in shell_visited:
+        planned_suffix = invert_word(_reconstruct_path(shell_visited, s_key))
 
     root = _MCTSNode(s.copy())
     root_eval = evaluator.evaluate(root.state, target=frame, sym_views=self.root_sym_views, return_policy=True, return_diagnostics=emit_internals)
@@ -1044,10 +1289,10 @@ class MCTSSolver(BaseSolver):
     rec_policies: list[np.ndarray] = []
     rec_values: list[float] = []
     rec_stalls: list[bool] = []
-    visited_root_keys: set[bytes] = {s.tobytes()}
+    visited_root_keys: dict[bytes, int] = {s_key: 1}
 
     for step in range(1, int(max_steps) + 1):
-      if nodes_expanded >= max_nodes:
+      if nodes_expanded >= max_nodes and not planned_suffix:
         break
 
       # Free 1-step goal check
@@ -1080,87 +1325,106 @@ class MCTSSolver(BaseSolver):
         )
         return
 
-      if self.dirichlet_alpha > 0.0:
-        valid = root.priors > 0
-        noise = np.zeros(18, dtype=np.float32)
-        noise[valid] = self._rng.dirichlet(np.full(int(valid.sum()), self.dirichlet_alpha)).astype(np.float32)
-        root.priors = (1.0 - self.dirichlet_eps) * root.priors + self.dirichlet_eps * noise
-
       sims_done = 0
-      discovered_solution: list[int] | None = None
-      while sims_done < self.sims_per_move and nodes_expanded < max_nodes:
-        batch_n = min(self.batch_leaves, self.sims_per_move - sims_done)
-        pending_leaves: list[tuple[list[tuple[_MCTSNode, int]], _MCTSNode]] = []
-        terminal_trajs: list[tuple[list[tuple[_MCTSNode, int]], float]] = []
-
-        for _ in range(batch_n):
-          node = root
-          trace: list[tuple[_MCTSNode, int]] = []
-          seen_rollout: set[bytes] = {root.state_key}
-          for _d in range(self.max_rollout_depth):
-            act = self._select_action(node)
-            node.N[act] += 1
-            node.W[act] -= self.virtual_loss
-            trace.append((node, act))
-
-            child = node.children.get(act)
-            if child is None:
-              child = _MCTSNode(apply_action(node.state, act), parent=node, action_from_parent=act)
-              node.children[act] = child
-
-            if child.state_key == frame.target_key:
-              discovered_solution = [a for _, a in trace]
-              terminal_trajs.append((trace, 0.0))
-              break
-            if child.state_key in seen_rollout:
-              terminal_trajs.append((trace, -25.0))
-              break
-            seen_rollout.add(child.state_key)
-            if not child.expanded:
-              pending_leaves.append((trace, child))
-              break
-            node = child
-          else:
-            terminal_trajs.append((trace, node.v_init))
-
-        for trace, leaf_v in terminal_trajs:
-          v = leaf_v
-          for nd, act in reversed(trace):
-            v -= 1.0
-            nd.W[act] += self.virtual_loss + v
-
-        if pending_leaves:
-          l_out = evaluator.evaluate(np.stack([leaf.state for _, leaf in pending_leaves], axis=0), target=frame, sym_views=self.sym_views, return_policy=True)
-          states_evaluated += len(pending_leaves)
-          nodes_expanded += len(pending_leaves)
-          l_evs = l_out.cost_to_go.detach().cpu().numpy()
-          l_pols = None if l_out.policy_probs is None else l_out.policy_probs.detach().cpu().numpy()
-          for idx_l, (trace, leaf) in enumerate(pending_leaves):
-            ev_val = float(l_evs[idx_l])
-            if not leaf.expanded:
-              self._expand_node(leaf, ev_val, None if l_pols is None else l_pols[idx_l])
-            v = -ev_val
-            for nd, act in reversed(trace):
-              v -= 1.0
-              nd.W[act] += self.virtual_loss + v
-
-        sims_done += batch_n
-        if discovered_solution is not None:
-          break
-
-      visits = root.N.astype(np.float32)
-      v_sum = float(visits.sum())
-      visit_pol = (visits / v_sum) if v_sum > 0 else root.priors.copy()
-      root_backed_v = float(np.sum(root.W) / max(v_sum, 1.0))
-
-      if discovered_solution is not None:
-        action = discovered_solution[0]
-      elif self.temperature > 1e-4 and v_sum > 0:
-        lv = np.log(np.clip(visits, 1e-12, None)) / self.temperature
-        pv = np.exp(lv - np.max(lv))
-        action = int(self._rng.choice(18, p=pv / pv.sum()))
+      if planned_suffix:
+        action = planned_suffix.pop(0)
+        visit_pol = np.zeros(18, dtype=np.float32)
+        visit_pol[action] = 1.0
+        root_backed_v = -float(len(planned_suffix) + 1)
       else:
-        action = int(np.argmax(visits)) if v_sum > 0 else int(np.argmax(root.priors))
+        if self.dirichlet_alpha > 0.0:
+          valid = root.priors > 0
+          noise = np.zeros(18, dtype=np.float32)
+          noise[valid] = self._rng.dirichlet(np.full(int(valid.sum()), self.dirichlet_alpha)).astype(np.float32)
+          root.priors = (1.0 - self.dirichlet_eps) * root.priors + self.dirichlet_eps * noise
+
+        best_discovered: list[int] | None = None
+        while sims_done < self.sims_per_move and nodes_expanded < max_nodes:
+          batch_n = min(self.batch_leaves, self.sims_per_move - sims_done)
+          pending_leaves: list[tuple[list[tuple[_MCTSNode, int]], _MCTSNode]] = []
+          terminal_trajs: list[tuple[list[tuple[_MCTSNode, int]], float]] = []
+
+          for _ in range(batch_n):
+            node = root
+            trace: list[tuple[_MCTSNode, int]] = []
+            seen_rollout: set[bytes] = {root.state_key}
+            for _d in range(self.max_rollout_depth):
+              act = self._select_action(node)
+              node.inflight[act] += 1
+              trace.append((node, act))
+
+              child = node.children.get(act)
+              if child is None:
+                child = _MCTSNode(apply_action(node.state, act), parent=node, action_from_parent=act)
+                node.children[act] = child
+
+              if shell_visited is not None and child.state_key in shell_visited:
+                rem = shell_visited[child.state_key][2]
+                cand_sol = [a for _, a in trace] + invert_word(_reconstruct_path(shell_visited, child.state_key))
+                if best_discovered is None or len(cand_sol) < len(best_discovered):
+                  best_discovered = cand_sol
+                terminal_trajs.append((trace, -float(rem)))
+                break
+              if child.state_key == frame.target_key:
+                cand_sol = [a for _, a in trace]
+                if best_discovered is None or len(cand_sol) < len(best_discovered):
+                  best_discovered = cand_sol
+                terminal_trajs.append((trace, 0.0))
+                break
+              if child.state_key in seen_rollout:
+                terminal_trajs.append((trace, -25.0))
+                break
+              seen_rollout.add(child.state_key)
+              if not child.expanded:
+                pending_leaves.append((trace, child))
+                break
+              node = child
+            else:
+              terminal_trajs.append((trace, node.v_init))
+
+          for trace, leaf_v in terminal_trajs:
+            self._backup_trace(trace, leaf_v)
+
+          if pending_leaves:
+            l_out = evaluator.evaluate(np.stack([leaf.state for _, leaf in pending_leaves], axis=0), target=frame, sym_views=self.sym_views, return_policy=True)
+            states_evaluated += len(pending_leaves)
+            nodes_expanded += len(pending_leaves)
+            l_evs = l_out.cost_to_go.detach().cpu().numpy()
+            l_pols = None if l_out.policy_probs is None else l_out.policy_probs.detach().cpu().numpy()
+            for idx_l, (trace, leaf) in enumerate(pending_leaves):
+              ev_val = float(l_evs[idx_l])
+              if not leaf.expanded:
+                self._expand_node(leaf, ev_val, None if l_pols is None else l_pols[idx_l])
+              self._backup_trace(trace, -ev_val)
+
+          sims_done += batch_n
+          if best_discovered is not None:
+            break
+
+        visits = root.N.astype(np.float32)
+        v_sum = float(visits.sum())
+        visit_pol = (visits / v_sum) if v_sum > 0 else root.priors.copy()
+        q_root = self._action_q(root)
+        root_backed_v = float(np.max(q_root[root.N > 0])) if np.any(root.N > 0) else root.v_init
+
+        if best_discovered is not None:
+          action = best_discovered[0]
+          planned_suffix = best_discovered[1:]
+        elif self.temperature > 1e-4 and v_sum > 0:
+          lv = np.log(np.clip(visits, 1e-12, None)) / self.temperature
+          pv = np.exp(lv - np.max(lv))
+          action = int(self._rng.choice(18, p=pv / pv.sum()))
+        else:
+          nbr_keys = [root_nbrs[a].tobytes() for a in range(18)]
+          revisit_pen = np.array([visited_root_keys.get(k, 0) for k in nbr_keys], dtype=np.float64)
+          if self.backup_mode in ("max", "mix") and np.any(root.N > 0):
+            base_score = np.where(root.N > 0, q_root + 1e-4 * visits, -1e6)
+          else:
+            base_score = visits.astype(np.float64) if v_sum > 0 else root.priors.astype(np.float64)
+          if root.last_face >= 0:
+            base_score[3 * root.last_face : 3 * root.last_face + 3] -= 50.0
+          base_score = base_score - 100.0 * revisit_pen
+          action = int(np.argmax(base_score))
 
       next_root = root.children.get(action) or _MCTSNode(apply_action(root.state, action), action_from_parent=action)
       next_root.parent = None
@@ -1168,7 +1432,7 @@ class MCTSSolver(BaseSolver):
       path.append(action)
 
       is_revisit = root.state_key in visited_root_keys
-      visited_root_keys.add(root.state_key)
+      visited_root_keys[root.state_key] = visited_root_keys.get(root.state_key, 0) + 1
       if record_training_data:
         rec_policies.append(visit_pol)
         rec_values.append(max(0.0, -root_backed_v))
@@ -1176,10 +1440,10 @@ class MCTSSolver(BaseSolver):
         rec_states.append(root.state.copy())
 
       solved = bool(frame.matches(root.state))
-      done = solved or (step == int(max_steps)) or (nodes_expanded >= max_nodes)
+      done = solved or (step == int(max_steps)) or (nodes_expanded >= max_nodes and not planned_suffix)
       status = "solved" if solved else ("budget_hit" if done else "running")
 
-      if (not done and (not root.expanded or emit_internals)) or (done and emit_internals):
+      if (not done and not planned_suffix and (not root.expanded or emit_internals)) or (done and emit_internals):
         root_eval = evaluator.evaluate(root.state, target=frame, sym_views=self.root_sym_views, return_policy=True, return_diagnostics=emit_internals)
         states_evaluated += 1
         if not root.expanded:
