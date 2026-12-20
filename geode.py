@@ -24,6 +24,7 @@ from torch.optim.lr_scheduler import LambdaLR
 from torch.utils.data import DataLoader, Dataset
 
 from cube import Cube
+from cube_ops import get_sym_view_indices
 from dataset import ArchiveProcessor, MasterArchiveReader
 
 
@@ -225,6 +226,7 @@ class GeodeConfig:
   val_ood_samples: int = 1024
 
   # Representation & Backbone (Gram 1431 -> 4096 -> 2048 -> 21 [distances 0..20])
+  arch: str = "mlp_v1"             # Backbone registry key ("mlp_v1", future residual/gated nets)
   input_type: str = "onehot"       # "onehot" (feat_dim=6) or "orthogonal" (feat_dim=3)
   hidden_dim: int = 4096
   max_distance: int = 20           # Produces max_distance + 1 = 21 distance classes (0..20)
@@ -859,6 +861,38 @@ class GeodeBackbone(nn.Module):
     return dist_logits
 
 
+BACKBONE_REGISTRY: dict[str, Any] = {
+    "mlp_v1": GeodeBackbone,
+}
+
+
+def register_backbone(name: str):
+  # Decorator to register new GEODE backbone architectures for drop-in use.
+  def _wrap(cls):
+    BACKBONE_REGISTRY[name] = cls
+    return cls
+  return _wrap
+
+
+def build_backbone(
+    cfg: GeodeConfig,
+    pair_dim: int,
+    num_classes: int,
+    enable_policy_head: bool,
+) -> nn.Module:
+  arch_name = getattr(cfg, "arch", "mlp_v1") or "mlp_v1"
+  if arch_name not in BACKBONE_REGISTRY:
+    raise ValueError(
+        f"Unknown GEODE backbone arch '{arch_name}'. Available: {sorted(BACKBONE_REGISTRY)}"
+    )
+  return BACKBONE_REGISTRY[arch_name](
+      pair_dim=pair_dim,
+      hidden_dim=cfg.hidden_dim,
+      num_classes=num_classes,
+      enable_policy_head=enable_policy_head,
+  )
+
+
 class GeodePredictor(LightningModule):
   """
   GEODE: Geodesic Eikonal Orbit-Distributional Equivariance.
@@ -890,16 +924,16 @@ class GeodePredictor(LightningModule):
     self.num_symmetries = 48 if cfg.use_mirror_symmetries else 24
 
     # Core backbone + lagged EMA target network for Bellman+
-    self.network = GeodeBackbone(
+    self.network = build_backbone(
+        cfg=cfg,
         pair_dim=self.pair_dim,
-        hidden_dim=cfg.hidden_dim,
         num_classes=self.num_classes,
         enable_policy_head=cfg.enable_policy_head,
     )
     if cfg.enable_bellman_plus:
-      self.ema_network = GeodeBackbone(
+      self.ema_network = build_backbone(
+          cfg=cfg,
           pair_dim=self.pair_dim,
-          hidden_dim=cfg.hidden_dim,
           num_classes=self.num_classes,
           enable_policy_head=False,
       )
@@ -1466,51 +1500,99 @@ class GeodePredictor(LightningModule):
   # Forward, Training Step & Validation Step
   # ----------------------------------------------------------------------------
 
-  def forward(self, x: torch.Tensor, return_policy: bool = False):
-    """
-    Inference forward pass with full O_h symmetry consensus (48-fold or 24-fold).
-    Accepts (B, 54) uint8 states or (B, 54*feat_dim) float encodings.
-    Returns distance probabilities (B, 21), or (dist_probs, policy_probs) if return_policy=True.
-    """
-    x_pairs = self._features_to_gram(x)
-    if not self.cfg.enable_symmetry_consistency:
-      out = self.network(x_pairs, return_policy=return_policy)
-      if return_policy and self.network.policy_head is not None:
-        return fixed_softmax(out[0], dim=-1), fixed_softmax(out[1], dim=-1)
-      return fixed_softmax(out, dim=-1)
+  def predict_geode(
+      self,
+      x: torch.Tensor,
+      *,
+      sym_views: int | None = None,
+      return_policy: bool = True,
+      return_views: bool = False,
+      max_expanded_batch: int = 8192,
+      use_amp: bool = True,
+  ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    # High-throughput deterministic O_h inference supporting arbitrary view counts
+    # (1, 2, 4, 6, 8, 12, 24, 48) and optional per-view diagnostic stacks.
+    want_pol = bool(return_policy and self.network.policy_head is not None)
+    use_cuda_amp = bool(use_amp and x.device.type == "cuda")
 
-    chunk_size = 128
-    all_dist_probs = []
-    all_pol_probs = []
-    S = self.num_symmetries
+    with torch.inference_mode():
+      x_pairs = self._features_to_gram(x)
+      if not self.cfg.enable_symmetry_consistency:
+        view_indices = (0,)
+      else:
+        view_indices = get_sym_view_indices(sym_views, self.num_symmetries)
+      S = len(view_indices)
+      sym_idx = torch.tensor(view_indices, dtype=torch.long, device=x_pairs.device)
+      selected_perms = self.pair_oh_perms[sym_idx]  # (S, 1431)
+      act_map = self.action_transforms[sym_idx] if want_pol else None  # (S, 18)
 
-    # Direct pullback: base move a0 sits at action_transforms[t, a0] in symmetry frame t
-    if return_policy and self.network.policy_head is not None:
-      act_map = self.action_transforms[:S]  # (S, 18)
-    else:
-      act_map = None
+      # Scale state chunk inversely with S so Beam/A* at S=1 runs full-width GPU batches
+      eff_chunk = max(1, int(max_expanded_batch) // max(1, S))
 
-    with torch.no_grad():
-      for i in range(0, x_pairs.size(0), chunk_size):
-        chunk = x_pairs[i : i + chunk_size]
-        x_all, _ = self._expand_symmetries(chunk, k_sub=None)
-        out = self.network(x_all, return_policy=(act_map is not None))
-        if act_map is not None:
-          d_logits, p_logits = out
-          d_probs = fixed_softmax(d_logits.view(-1, S, self.num_classes), dim=-1).mean(dim=1)
-          p_probs_sym = fixed_softmax(p_logits.view(-1, S, 18), dim=-1)
-          p_probs_aligned = torch.gather(
-              p_probs_sym, 2, act_map.unsqueeze(0).expand(chunk.size(0), -1, -1)
-          ).mean(dim=1)
-          all_dist_probs.append(d_probs)
-          all_pol_probs.append(p_probs_aligned)
-        else:
-          d_probs = fixed_softmax(out.view(-1, S, self.num_classes), dim=-1).mean(dim=1)
-          all_dist_probs.append(d_probs)
+      all_dist = []
+      all_pol = []
+      all_dist_views = [] if return_views else None
+      all_pol_views = [] if (return_views and want_pol) else None
 
-    dist_out = torch.cat(all_dist_probs, dim=0)
-    if act_map is not None:
-      return dist_out, torch.cat(all_pol_probs, dim=0)
+      with torch.amp.autocast(device_type="cuda", dtype=torch.float16, enabled=use_cuda_amp):
+        for i in range(0, x_pairs.size(0), eff_chunk):
+          chunk = x_pairs[i : i + eff_chunk]
+          b_cur = chunk.size(0)
+          if S == 1 and view_indices[0] == 0:
+            x_exp = chunk
+          else:
+            x_exp = chunk[:, selected_perms].reshape(-1, self.pair_dim)
+
+          out = self.network(x_exp, return_policy=want_pol)
+          if want_pol:
+            d_logits, p_logits = out
+            d_views = fixed_softmax(d_logits.view(b_cur, S, self.num_classes), dim=-1)
+            p_sym = fixed_softmax(p_logits.view(b_cur, S, 18), dim=-1)
+            if S == 1 and view_indices[0] == 0:
+              p_views = p_sym
+            else:
+              p_views = torch.gather(
+                  p_sym, 2, act_map.unsqueeze(0).expand(b_cur, -1, -1)
+              )
+            all_dist.append(d_views.mean(dim=1))
+            all_pol.append(p_views.mean(dim=1))
+            if return_views:
+              all_dist_views.append(d_views)
+              all_pol_views.append(p_views)
+          else:
+            d_views = fixed_softmax(out.view(b_cur, S, self.num_classes), dim=-1)
+            all_dist.append(d_views.mean(dim=1))
+            if return_views:
+              all_dist_views.append(d_views)
+
+      dist_inf = torch.cat(all_dist, dim=0)
+      pol_inf = torch.cat(all_pol, dim=0) if want_pol else None
+      dv_inf = torch.cat(all_dist_views, dim=0) if all_dist_views is not None else None
+      pv_inf = torch.cat(all_pol_views, dim=0) if all_pol_views is not None else None
+
+    # Clone outside inference_mode so downstream cascades/RL never hit inference-tensor guards
+    return (
+        dist_inf.clone(),
+        None if pol_inf is None else pol_inf.clone(),
+        None if dv_inf is None else dv_inf.clone(),
+        None if pv_inf is None else pv_inf.clone(),
+    )
+
+  def forward(
+      self,
+      x: torch.Tensor,
+      return_policy: bool = False,
+      sym_views: int | None = None,
+  ):
+    dist_out, pol_out, _, _ = self.predict_geode(
+        x,
+        sym_views=sym_views,
+        return_policy=return_policy,
+        return_views=False,
+        use_amp=False,
+    )
+    if return_policy and pol_out is not None:
+      return dist_out, pol_out
     return dist_out
 
   def training_step(self, batch, batch_idx: int):
@@ -1958,6 +2040,7 @@ def parse_args() -> argparse.Namespace:
       help="Pillar preset for new runs (ignored when resuming an existing plan).",
   )
   p.add_argument("--name", type=str, default=None, help="Optional custom run name.")
+  p.add_argument("--arch", type=str, default=None, choices=sorted(BACKBONE_REGISTRY))
   p.add_argument("--input-type", type=str, default=None, choices=["onehot", "orthogonal"])
   p.add_argument("--epochs", type=int, default=None)
   p.add_argument("--steps-per-epoch", type=int, default=None)
@@ -2012,6 +2095,8 @@ def main() -> None:
 
   if run_dir is None:
     cfg = apply_preset(GeodeConfig(checkpoints_root=args.checkpoints_root), args.preset)
+    if args.arch is not None:
+      cfg.arch = args.arch
     if args.input_type is not None:
       cfg.input_type = args.input_type
     if args.epochs is not None:

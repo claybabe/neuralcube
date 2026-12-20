@@ -12,12 +12,90 @@ from torch import tensor, argsort, float32, cuda
 from tkinter import Tk, filedialog
 from collections import defaultdict
 
+import torch
+from geode import load_geode_model
+
+
+def is_geode_checkpoint(path):
+  if os.path.exists(os.path.join(os.path.dirname(path), "training_plan.json")):
+    return True
+  ckpt = torch.load(path, map_location="cpu", weights_only=False)
+  sd = ckpt.get("state_dict", ckpt) if isinstance(ckpt, dict) else {}
+  return "network.trunk.0.weight" in sd
+
+
+class GeodeEvalAdapter:
+  """Adapts GeodePredictor (B, 21) probs to simulate.py's scalar EV contract."""
+
+  def __init__(self, ckpt_path, device):
+    self.device = device
+    self.model = load_geode_model(ckpt_path, device=device)
+
+  @torch.no_grad()
+  def __call__(self, x):
+    x = x.to(self.device)
+    if x.dtype == torch.uint8 or x.size(-1) == 54:
+      states_u8 = x.to(torch.uint8)
+    else:
+      # Handles (324,), (54, 6), (B, 324), or (B, 54, 6) in 0/1 or -1/+1;
+      # converting via argmax -> color * 9 works for both onehot & orthogonal GEODE models.
+      if x.dim() == 1 or (x.dim() == 2 and x.shape == (54, 6)):
+        x = x.unsqueeze(0)
+      colors = x.reshape(x.size(0), 54, 6).argmax(dim=-1)
+      states_u8 = (colors * 9).to(torch.uint8)
+
+    probs = self.model(states_u8)  # (B, 21), 48-fold O_h averaged
+    evs = (probs * self.model.eval_distances).sum(dim=-1)
+    return evs.cpu()
+
+
+class UnifiedEnsemble:
+  """Drop-in replacement for RubikEnsemble supporting GEODE, legacy, or mixed runs."""
+
+  def __init__(self, model_paths, device):
+    self.entries = []
+    legacy_paths = []
+    for path in model_paths:
+      if is_geode_checkpoint(path):
+        print(f"[Ensemble] Loading GEODE model: {os.path.basename(path)}")
+        self.entries.append((1.0, GeodeEvalAdapter(path, device=device)))
+      else:
+        legacy_paths.append(path)
+    if legacy_paths:
+      print(f"[Ensemble] Loading {len(legacy_paths)} legacy model(s)")
+      self.entries.append((float(len(legacy_paths)), RubikEnsemble(legacy_paths, device=device)))
+
+  @torch.no_grad()
+  def __call__(self, x):
+    total_w = sum(w for w, _ in self.entries)
+    acc = None
+    for w, m in self.entries:
+      out = m(x).detach().cpu().reshape(-1)
+      acc = out * w if acc is None else acc + out * w
+    return acc / total_w
+
+
+def make_random_endpoints(count=64, depth=10, seed=42):
+  """Fallback scrambles so GEODE checkpoints don't need train_endpoints.dat."""
+  rng = np.random.default_rng(seed)
+  actions = np.array(Cube.actions, dtype=np.int64)
+  endpoints = []
+  for _ in range(count):
+    s = np.arange(54, dtype=np.uint8)
+    prev_face = -1
+    for _ in range(depth):
+      choices = [a for a in range(18) if (a // 3) != prev_face]
+      a = choices[int(rng.integers(0, len(choices)))]
+      prev_face = a // 3
+      s = s[actions[a]]
+    endpoints.append(s)
+  return endpoints
 
 def pygame_loop(queue, stop_event):
   global ENDPOINTS, ENDPOINT, model
   pygame.init()
   clock = pygame.time.Clock()
-  my_font = pygame.font.SysFont('freesans', 100)
+  my_font = pygame.font.SysFont('freesans', 48)
 
   display_info = pygame.display.Info()
   screen_width = display_info.current_w
@@ -111,7 +189,7 @@ def pygame_loop(queue, stop_event):
           neuralcube.history = defaultdict(int)
           solving = False
 
-        if event.key == pygame.K_KP_ENTER:
+        if event.key == pygame.K_KP_ENTER or event.key == pygame.K_RETURN:
           if not neuralcube.isSolved():
             solving = True
 
@@ -253,7 +331,8 @@ if __name__ == "__main__":
     raise FileNotFoundError("No model files selected.")
 
   if not all_endpoints_lists:
-    raise FileNotFoundError("No train_endpoints.dat found across selected model directories.")
+    print("No train_endpoints.dat found — generating 64 random 20-move scrambles.")
+    all_endpoints_lists.append(make_random_endpoints())
 
   # Interleave endpoints across models
   max_len = max(len(ep) for ep in all_endpoints_lists)
@@ -270,7 +349,7 @@ if __name__ == "__main__":
   neuralcube.history = defaultdict(int)
   neuralcube.setState(ENDPOINTS[ENDPOINT])
 
-  model = RubikEnsemble(model_paths, device=eval_device)
+  model = UnifiedEnsemble(model_paths, device=eval_device)
 
   try:
     asyncio.run(main())

@@ -1,293 +1,345 @@
 # 2026 - copyright - all rights reserved - clayton thomas baber
 
-import os
-import sys
-import json
+"""Headless benchmark suite comparing evaluators x solvers x sym_views across depths & arbitrary targets."""
+from __future__ import annotations
+
 import argparse
+import json
+import os
+import time
+from dataclasses import dataclass
+from typing import Any, Sequence
+
 import numpy as np
-import torch
-from collections import defaultdict
-from tkinter import Tk, filedialog
-from tqdm import tqdm
 
-from cube import Cube
-from model import RubikEnsemble
-from solver import (
-  GreedySolver,
-  ReverseGreedySolver,
-  BidirectionalGreedySolver,
-  BeamSearchSolver,
-  SolveStatus,
+from cube_ops import (
+    ACTION_TRANSFORMS_NP,
+    ANTI_ACTIONS_NP,
+    SOLVED_STATE,
+    TargetFrame,
+    apply_word,
+    invert_word,
+    random_scramble,
+    random_scrambles_batch,
 )
-
-# ==============================================================================
-# SOLVER REGISTRY PATTERN
-# ==============================================================================
-# To add a new search strategy:
-#   1. Implement the strategy as a subclass of BaseSolver in solver.py
-#   2. Import it above: from solver import MyNewSolver
-#   3. Register it below: "mynewsolver": MyNewSolver
-SOLVER_REGISTRY = {
-  "greedy": GreedySolver,
-  "reverse_greedy": ReverseGreedySolver,
-  "bidirectional": BidirectionalGreedySolver,
-  "beam": BeamSearchSolver,
-  # "astar": AStarSolver,
-  # "idastar": IDASolver,
-}
+from evaluators import (
+    CachedEvaluator,
+    CascadeEvaluator,
+    CubeEvaluator,
+    EnsembleEvaluator,
+    GeodeModelEvaluator,
+)
+from solvers import SOLVER_REGISTRY, SolveResult, build_solver
 
 
-def pick_model_files(initial_dir: str = "checkpoints") -> list[str]:
-  """Interactive file dialog for selecting .ckpt or .pt checkpoints."""
-  root = Tk()
-  root.withdraw()
-  root.attributes("-topmost", True)
-
-  try:
-    num_models_str = input("Number of models to evaluate / ensemble (default 1): ").strip()
-    num_models = int(num_models_str) if num_models_str else 1
-  except ValueError:
-    num_models = 1
-
-  model_paths = []
-  for i in range(num_models):
-    path = filedialog.askopenfilename(
-      initialdir=initial_dir,
-      title=f"Select Model File {i + 1} of {num_models} (.ckpt or .pt)",
-      filetypes=[
-        ("Model Checkpoint or Shrunk", "*.ckpt *.pt"),
-        ("Lightning Checkpoints", "*.ckpt"),
-        ("Shrunk PyTorch Models", "*.pt"),
-        ("All Files", "*.*"),
-      ]
-    )
-    if path:
-      model_paths.append(path)
-
-  root.destroy()
-  return model_paths
+@dataclass
+class BenchmarkCase:
+  case_id: int
+  suite: str
+  depth: int
+  start_state: np.ndarray
+  target_state: np.ndarray
 
 
-def load_endpoints_from_models(model_paths: list[str], deduplicate: bool = True) -> np.ndarray:
-  """Finds, loads, and optionally deduplicates train_endpoints.dat from model directories."""
-  all_endpoints = []
-  for path in model_paths:
-    run_dir = os.path.dirname(os.path.abspath(path))
-    endpoints_file = os.path.join(run_dir, "train_endpoints.dat")
-    if os.path.exists(endpoints_file):
-      file_size = os.path.getsize(endpoints_file)
-      num_ep = file_size // 54
-      mmap_ep = np.memmap(endpoints_file, dtype="uint8", mode="r", shape=(num_ep, 54))
-      all_endpoints.append(np.array(mmap_ep))
-      print(f"Loaded {num_ep:,} endpoints from {endpoints_file}")
-
-  if not all_endpoints:
-    fallback = "precomputed_rubiks_data/train_endpoints.dat"
-    if os.path.exists(fallback):
-      file_size = os.path.getsize(fallback)
-      num_ep = file_size // 54
-      mmap_ep = np.memmap(fallback, dtype="uint8", mode="r", shape=(num_ep, 54))
-      print(f"Loaded {num_ep:,} endpoints from fallback: {fallback}")
-      all_endpoints.append(np.array(mmap_ep))
+def generate_random_suite(
+    depths: Sequence[int],
+    num_cases: int,
+    seed: int = 42,
+    arbitrary_targets: bool = False,
+) -> list[BenchmarkCase]:
+  """Builds reproducible non-backtracking random scrambles (solved or arbitrary S -> T targets)."""
+  rng = np.random.default_rng(seed)
+  cases: list[BenchmarkCase] = []
+  cid = 0
+  for d in depths:
+    d_int = int(d)
+    if not arbitrary_targets:
+      starts, _ = random_scrambles_batch(num_cases, d_int, rng=rng)
+      for i in range(num_cases):
+        cases.append(BenchmarkCase(cid, "random", d_int, starts[i], SOLVED_STATE.copy()))
+        cid += 1
     else:
-      raise FileNotFoundError(
-        "Could not locate train_endpoints.dat in model directories or precomputed_rubiks_data."
-      )
-
-  max_len = max(len(ep) for ep in all_endpoints)
-  interleaved = []
-  for idx in range(max_len):
-    for ep_list in all_endpoints:
-      if idx < len(ep_list):
-        interleaved.append(ep_list[idx])
-
-  endpoints_arr = np.array(interleaved, dtype=np.uint8)
-  if deduplicate:
-    endpoints_arr = np.unique(endpoints_arr, axis=0)
-    print(f"Deduplicated to {len(endpoints_arr):,} unique physical cube states.")
-
-  return endpoints_arr
+      targets, _ = random_scrambles_batch(num_cases, 20, rng=rng)
+      for i in range(num_cases):
+        t_st = targets[i]
+        s_st, _ = random_scramble(d_int, rng=rng, start=t_st)
+        cases.append(BenchmarkCase(cid, "arb_target", d_int, s_st, t_st))
+        cid += 1
+  return cases
 
 
-def evaluate(
-  model_paths: list[str],
-  solver_name: str = "greedy",
-  budget: int = 42,
-  beam_width: int = 16,
-  max_delta_h: float = 1.05,
-  max_endpoints: int | None = None,
-  deduplicate: bool = True,
-  device: str | None = None,
-):
-  eval_device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-  print(f"\nDevice: {eval_device}")
-  print(f"Loading {len(model_paths)} model(s) into RubikEnsemble...")
-  model = RubikEnsemble(model_paths, device=eval_device)
+def generate_htm4_val_suite(
+    depths: Sequence[int],
+    num_cases: int,
+    *,
+    master_dir: str = "data/master_archive_data",
+    split_seed: int = 42,
+    val_path_fraction: float = 0.05,
+    sample_seed: int = 1337,
+    arbitrary_targets: bool = False,
+) -> list[BenchmarkCase]:
+  """Samples exact-distance cases strictly from the held-out GEODE validation split (zero leakage)."""
+  from dataset import MasterArchiveReader
 
-  # ----------------------------------------------------------------------------
-  # Solver Factory Resolution
-  # ----------------------------------------------------------------------------
-  solver_key = solver_name.strip().lower()
-  if solver_key not in SOLVER_REGISTRY:
-    available = ", ".join(list(SOLVER_REGISTRY.keys()))
-    raise ValueError(f"Unknown solver '{solver_name}'. Available solvers: [{available}]")
+  reader = MasterArchiveReader(master_dir)
+  num_total = reader.num_paths
+  path_len = reader.path_len
 
-  solver_cls = SOLVER_REGISTRY[solver_key]
-  solver_kwargs = {"model": model, "max_steps": budget, "device": eval_device}
-  if solver_key == "beam":
-    solver_kwargs["beam_width"] = beam_width
-    solver_kwargs["max_delta_h"] = max_delta_h
+  split_rng = np.random.default_rng(split_seed)
+  perm = split_rng.permutation(num_total)
+  n_val = max(1, int(round(num_total * val_path_fraction)))
+  val_indices = np.sort(perm[:n_val])
+  val_paths = np.array(reader.paths[val_indices], dtype=np.uint8)
 
-  solver = solver_cls(**solver_kwargs)
-  solver_label = (
-    f"{solver_cls.__name__} (width={beam_width})"
-    if solver_key == "beam"
-    else solver_cls.__name__
+  rng = np.random.default_rng(sample_seed)
+  cases: list[BenchmarkCase] = []
+  cid = 0
+  for d in depths:
+    d_int = min(int(d), path_len)
+    for _ in range(num_cases):
+      p_idx = int(rng.integers(0, len(val_paths)))
+      t_idx = int(rng.integers(0, 48))
+      word = ACTION_TRANSFORMS_NP[t_idx, val_paths[p_idx]]
+      if int(rng.integers(0, 2)) == 1:
+        word = ANTI_ACTIONS_NP[word[::-1]]
+      start_pos = int(rng.integers(0, path_len - d_int + 1))
+      sub = word[start_pos : start_pos + d_int]
+      if not arbitrary_targets:
+        s_st = apply_word(SOLVED_STATE, sub)
+        t_st = SOLVED_STATE.copy()
+        suite_name = "htm4_val"
+      else:
+        t_st, _ = random_scramble(20, rng=rng)
+        s_st = apply_word(t_st, invert_word(sub))
+        suite_name = "htm4_val_arb"
+      cases.append(BenchmarkCase(cid, suite_name, d_int, s_st, t_st))
+      cid += 1
+  return cases
+
+
+def summarize_results(
+    evaluator_id: str,
+    solver_name: str,
+    sym_views: int,
+    suite: str,
+    depth: int,
+    results: list[SolveResult],
+) -> dict[str, Any]:
+  n = len(results)
+  solved_res = [r for r in results if r.solved]
+  n_solved = len(solved_res)
+  n_verified = sum(1 for r in solved_res if r.verify())
+  if n_verified != n_solved:
+    raise AssertionError(
+        f"VERIFICATION FAILED for {solver_name} (depth={depth}): "
+        f"{n_verified}/{n_solved} reported solves verified!"
+    )
+
+  moves = np.array([r.num_moves for r in solved_res], dtype=np.float64) if solved_res else np.array([])
+  nodes = np.array([r.nodes_expanded for r in results], dtype=np.float64)
+  evals = np.array([r.states_evaluated for r in results], dtype=np.float64)
+  times = np.array([r.elapsed_ms for r in results], dtype=np.float64)
+  total_sec = float(times.sum()) / 1000.0
+
+  return {
+      "evaluator": evaluator_id,
+      "solver": solver_name,
+      "sym_views": sym_views,
+      "suite": suite,
+      "depth": depth,
+      "n": n,
+      "solved": n_solved,
+      "solve_rate": (100.0 * n_solved / n) if n > 0 else 0.0,
+      "mean_moves": float(moves.mean()) if moves.size else float("nan"),
+      "med_moves": float(np.median(moves)) if moves.size else float("nan"),
+      "p95_moves": float(np.percentile(moves, 95)) if moves.size else float("nan"),
+      "min_moves": int(moves.min()) if moves.size else -1,
+      "mean_nodes": float(nodes.mean()) if nodes.size else 0.0,
+      "mean_evals": float(evals.mean()) if evals.size else 0.0,
+      "mean_ms": float(times.mean()) if times.size else 0.0,
+      "med_ms": float(np.median(times)) if times.size else 0.0,
+      "states_per_sec": (float(evals.sum()) / total_sec) if total_sec > 0 else 0.0,
+  }
+
+
+def _fmt_num(val: float, fmt: str = ".1f") -> str:
+  return "   - " if (val != val) else format(val, fmt)
+
+
+def print_summary_table(rows: list[dict[str, Any]]) -> None:
+  header = (
+      f"{'Solver':16s} | {'V':>2s} | {'Suite':12s} | {'D':>2s} | {'Solved':>9s} | "
+      f"{'MeanMv':>6s} | {'MedMv':>5s} | {'P95Mv':>5s} | {'Nodes':>7s} | {'MeanMs':>8s} | {'St/s':>8s}"
   )
-  # ----------------------------------------------------------------------------
+  print("\n" + "=" * len(header))
+  print(header)
+  print("-" * len(header))
+  for r in rows:
+    solved_str = f"{r['solved']:2d}/{r['n']:<2d} {r['solve_rate']:3.0f}%"
+    print(
+        f"{r['solver']:16s} | {r['sym_views']:2d} | {r['suite']:12s} | {r['depth']:2d} | {solved_str:>9s} | "
+        f"{_fmt_num(r['mean_moves'], '6.2f')} | {_fmt_num(r['med_moves'], '5.1f')} | {_fmt_num(r['p95_moves'], '5.1f')} | "
+        f"{r['mean_nodes']:7.1f} | {r['mean_ms']:8.1f} | {r['states_per_sec']:8.0f}"
+    )
+  print("=" * len(header))
 
-  endpoints = load_endpoints_from_models(model_paths, deduplicate=deduplicate)
 
-  if max_endpoints is not None and max_endpoints < len(endpoints):
-    endpoints = endpoints[:max_endpoints]
+def build_cli_evaluator(args: argparse.Namespace) -> CubeEvaluator:
+  members = [GeodeModelEvaluator(p, device=args.device, use_amp=not args.no_amp) for p in args.ckpt]
+  ev: CubeEvaluator = (
+      members[0]
+      if len(members) == 1
+      else EnsembleEvaluator(members, mode=args.ensemble_mode)
+  )
+  if args.cascade:
+    ev = CascadeEvaluator(
+        fast_evaluator=ev,
+        heavy_evaluator=ev,
+        fast_sym_views=1,
+        heavy_sym_views=args.cascade_heavy_views,
+        refine_ev_threshold=args.cascade_threshold,
+    )
+  if args.cache:
+    ev = CachedEvaluator(ev, max_entries=args.cache_size)
+  return ev
 
-  num_endpoints = len(endpoints)
-  print(f"\nEvaluating with [{solver_label}] across {num_endpoints:,} endpoints (Budget: {budget} moves)...")
 
-  tallies = {
-    "total": 0,
-    "solved": 0,
-    "dead": 0,
-    "timeout": 0,
-    "moves": defaultdict(int),
-  }
+def default_max_steps_for(solver_name: str) -> int:
+  base = solver_name[len("reverse:"):] if solver_name.startswith("reverse:") else solver_name
+  if base in ("beam", "bi_beam"):
+    return 32
+  if base == "astar":
+    return 500
+  if base == "mcts":
+    return 60
+  return 250
 
-  cube = Cube()
-  pbar = tqdm(endpoints, desc="Solving endpoints", unit="cube")
 
-  for ep in pbar:
-    cube.reset()
-    cube.setState(ep)
-    result = solver.solve(cube)
+def build_cli_solver(name: str, sym_views: int, args: argparse.Namespace):
+  base = name[len("reverse:"):] if name.startswith("reverse:") else name
+  kw: dict[str, Any] = {"sym_views": sym_views}
+  if base in ("greedy_ev", "blended_greedy", "beam", "bi_beam", "astar"):
+    kw["heuristic"] = args.heuristic
+    kw["quantile_q"] = args.quantile_q
+  if base == "blended_greedy":
+    kw["policy_weight"] = args.policy_weight
+    kw["top_k"] = args.top_k
+  elif base in ("beam", "bi_beam"):
+    kw["beam_width"] = args.beam_width
+    if base == "beam":
+      kw["policy_weight"] = args.beam_policy_weight
+  elif base == "astar":
+    kw["batch_size"] = args.astar_batch
+    kw["heuristic_weight"] = args.astar_weight
+  elif base == "mcts":
+    kw["sims_per_move"] = args.mcts_sims
+    kw["batch_leaves"] = args.mcts_batch
+    kw["c_puct"] = args.mcts_cpuct
+    kw["root_sym_views"] = max(sym_views, min(12, sym_views * 3))
+  return build_solver(name, **kw)
 
-    tallies["total"] += 1
-    if result.status == SolveStatus.SOLVED:
-      tallies["solved"] += 1
-      tallies["moves"][result.moves] += 1
-    elif result.status == SolveStatus.DEAD:
-      tallies["dead"] += 1
-    elif result.status == SolveStatus.TIMEOUT:
-      tallies["timeout"] += 1
 
-    solved_pct = (tallies["solved"] / tallies["total"]) * 100
-    pbar.set_postfix({
-      "Solve%": f"{solved_pct:.1f}%",
-      "Dead": tallies["dead"],
-      "Timeout": tallies["timeout"],
-    })
+def parse_args() -> argparse.Namespace:
+  p = argparse.ArgumentParser(description="Benchmark GEODE evaluators and solvers.")
+  p.add_argument("--ckpt", type=str, nargs="+", required=True, help="One or more GEODE .ckpt paths (multiple = ensemble).")
+  p.add_argument("--ensemble-mode", type=str, default="linear", choices=["linear", "log_pool"])
+  p.add_argument("--device", type=str, default=None, help="Device override ('cuda' or 'cpu').")
+  p.add_argument("--no-amp", action="store_true", help="Disable CUDA FP16 autocast.")
+  p.add_argument("--cascade", action="store_true", help="Wrap evaluator in 1-view -> heavy CascadeEvaluator.")
+  p.add_argument("--cascade-heavy-views", type=int, default=12)
+  p.add_argument("--cascade-threshold", type=float, default=11.0)
+  p.add_argument("--cache", action="store_true", help="Wrap evaluator in CachedEvaluator LRU cache.")
+  p.add_argument("--cache-size", type=int, default=200_000)
 
-  total = tallies["total"]
-  solved = tallies["solved"]
-  dead = tallies["dead"]
-  timeout = tallies["timeout"]
+  p.add_argument(
+      "--solvers",
+      type=str,
+      nargs="+",
+      default=["greedy_ev", "policy_greedy", "blended_greedy", "beam", "bi_beam"],
+      help=f"Solvers to benchmark (supports 'reverse:<name>'). Available: {sorted(SOLVER_REGISTRY)}",
+  )
+  p.add_argument("--sym-views", type=int, nargs="+", default=[4], help="Symmetry view counts to sweep.")
+  p.add_argument("--suite", type=str, default="random", choices=["random", "htm4"])
+  p.add_argument("--depths", type=int, nargs="+", default=[8, 12, 16, 20])
+  p.add_argument("--num-cases", type=int, default=20, help="Cases per depth.")
+  p.add_argument("--arbitrary-targets", action="store_true", help="Test arbitrary S -> T destinations.")
+  p.add_argument("--seed", type=int, default=42)
+  p.add_argument("--master-dir", type=str, default="data/master_archive_data")
 
-  if total == 0:
-    print("No endpoints were evaluated.")
-    return
+  p.add_argument("--max-steps", type=int, default=None, help="Override max steps / layers per solver.")
+  p.add_argument("--max-nodes", type=int, default=150_000)
+  p.add_argument("--heuristic", type=str, default="ev", choices=["ev", "quantile", "mode"])
+  p.add_argument("--quantile-q", type=float, default=0.25)
+  p.add_argument("--policy-weight", type=float, default=0.5)
+  p.add_argument("--top-k", type=int, default=18)
+  p.add_argument("--beam-width", type=int, default=512)
+  p.add_argument("--beam-policy-weight", type=float, default=0.0)
+  p.add_argument("--astar-batch", type=int, default=256)
+  p.add_argument("--astar-weight", type=float, default=1.25)
+  p.add_argument("--mcts-sims", type=int, default=128)
+  p.add_argument("--mcts-batch", type=int, default=16)
+  p.add_argument("--mcts-cpuct", type=float, default=1.5)
 
-  print("\n" + "=" * 55)
-  print(f"EVALUATION SUMMARY ({solver_label})")
-  print("=" * 55)
-  print(f"Total Scrambles Evaluated: {total:>8,}")
-  print(f"Solved:                   {solved:>8,}  ({(solved / total) * 100:>6.2f}%)")
-  print(f"Dead (No unvisited exit): {dead:>8,}  ({(dead / total) * 100:>6.2f}%)")
-  print(f"Timed Out (Hit {budget:>2d} steps): {timeout:>8,}  ({(timeout / total) * 100:>6.2f}%)")
-  print("=" * 55)
+  p.add_argument("--json-out", type=str, default=None, help="Optional path to save benchmark summary JSON.")
+  return p.parse_args()
 
-  if solved > 0:
-    print("\nSOLVE MOVE DISTRIBUTION:")
-    print(" Moves |   Count  | % of Solved | Cumulative %")
-    print("-------+----------+-------------+--------------")
-    cum_solved = 0
-    sorted_moves = sorted(tallies["moves"].keys())
-    for m in sorted_moves:
-      cnt = tallies["moves"][m]
-      cum_solved += cnt
-      pct = (cnt / solved) * 100
-      cum_pct = (cum_solved / solved) * 100
-      print(f"  {m:>3d}  | {cnt:>8,} |   {pct:>6.2f}%   |   {cum_pct:>6.2f}%")
 
-    move_list = [m for m, cnt in tallies["moves"].items() for _ in range(cnt)]
-    print("-" * 55)
-    print(f"Min Moves:    {min(move_list)}")
-    print(f"Max Moves:    {max(move_list)}")
-    print(f"Mean Moves:   {np.mean(move_list):.2f}")
-    print(f"Median Moves: {np.median(move_list):.1f}")
-    print("=" * 55 + "\n")
+def main() -> None:
+  args = parse_args()
+  evaluator = build_cli_evaluator(args)
+  print(f"[Evaluate] Evaluator: {evaluator.evaluator_id}")
 
-  out_dir = os.path.dirname(os.path.abspath(model_paths[0]))
-  run_tag = f"{solver_key}_w{beam_width}" if solver_key == "beam" else solver_key
-  summary_path = os.path.join(out_dir, f"eval_{run_tag}_tallies.json")
-  summary_data = {
-    "solver": solver_cls.__name__,
-    "budget": budget,
-    "deduplicated": deduplicate,
-    "total": total,
-    "solved": solved,
-    "dead": dead,
-    "timeout": timeout,
-    "solve_rate": solved / total,
-    "move_distribution": {int(k): v for k, v in sorted(tallies["moves"].items())},
-  }
-  if solver_key == "beam":
-    summary_data["beam_width"] = beam_width
+  if args.suite == "htm4":
+    cases = generate_htm4_val_suite(
+        args.depths, args.num_cases,
+        master_dir=args.master_dir, sample_seed=args.seed,
+        arbitrary_targets=args.arbitrary_targets,
+    )
+  else:
+    cases = generate_random_suite(
+        args.depths, args.num_cases,
+        seed=args.seed, arbitrary_targets=args.arbitrary_targets,
+    )
 
-  with open(summary_path, "w") as f:
-    json.dump(summary_data, f, indent=2)
-  print(f"Tally results saved to: {summary_path}")
+  grouped: dict[tuple[str, int], list[BenchmarkCase]] = {}
+  for c in cases:
+    grouped.setdefault((c.suite, c.depth), []).append(c)
+
+  summary_rows: list[dict[str, Any]] = []
+  t_all = time.perf_counter()
+
+  for solver_name in args.solvers:
+    step_cap = default_max_steps_for(solver_name) if args.max_steps is None else args.max_steps
+    for sv in args.sym_views:
+      solver = build_cli_solver(solver_name, sv, args)
+      for (suite_name, depth), group in grouped.items():
+        if isinstance(evaluator, CachedEvaluator):
+          evaluator.clear()
+        res_list: list[SolveResult] = []
+        for c in group:
+          frame = TargetFrame.from_state(c.target_state)
+          r = solver.solve(
+              c.start_state, frame, evaluator,
+              max_steps=step_cap, max_nodes=args.max_nodes,
+          )
+          res_list.append(r)
+        row = summarize_results(evaluator.evaluator_id, solver.name, sv, suite_name, depth, res_list)
+        summary_rows.append(row)
+        print(
+            f"  [Done] {solver.name:16s} | v={sv:2d} | {suite_name:10s} d={depth:2d} | "
+            f"{row['solved']}/{row['n']} ({row['solve_rate']:5.1f}%) | "
+            f"med={_fmt_num(row['med_moves'], '.1f')} mv | {row['mean_ms']:.1f} ms"
+        )
+
+  print_summary_table(summary_rows)
+  print(f"Total benchmark time: {time.perf_counter() - t_all:.2f}s")
+
+  if args.json_out:
+    os.makedirs(os.path.dirname(args.json_out) or ".", exist_ok=True)
+    with open(args.json_out, "w", encoding="utf-8") as f:
+      json.dump({"evaluator": evaluator.evaluator_id, "rows": summary_rows}, f, indent=2)
+    print(f"Saved JSON report to {args.json_out}")
 
 
 if __name__ == "__main__":
-  parser = argparse.ArgumentParser(description="Evaluate Neuralcube search strategies across endpoints.")
-  parser.add_argument("--models", nargs="+", type=str, default=None, help="Paths to .ckpt or .pt model files.")
-  parser.add_argument(
-    "--solver",
-    type=str,
-    default="greedy",
-    help=f"Search strategy to execute. Registered options: {list(SOLVER_REGISTRY.keys())}",
-  )
-  parser.add_argument(
-    "--budget",
-    type=int,
-    default=42,
-    help="Max move/step budget allowed per scramble before timing out (default: 42).",
-  )
-  parser.add_argument(
-    "--beam_width",
-    type=int,
-    default=16,
-    help="Active frontier width for BeamSearchSolver (default: 16).",
-  )
-  parser.add_argument(
-    "--max_delta_h",
-    type=float,
-    default=1.05,
-    help="Max allowable heuristic drop per step in BeamSearchSolver before rejecting as OOD (default: 1.05).",
-  )
-  parser.add_argument("--max_endpoints", type=int, default=None, help="Limit number of endpoints to evaluate.")
-  parser.add_argument("--no_dedup", action="store_true", help="Disable physical state deduplication.")
-  args = parser.parse_args()
-
-  paths = args.models if args.models else pick_model_files()
-  if not paths:
-    print("No model files selected. Exiting.")
-    sys.exit(0)
-
-  evaluate(
-    model_paths=paths,
-    solver_name=args.solver,
-    budget=args.budget,
-    beam_width=args.beam_width,
-    max_endpoints=args.max_endpoints,
-    deduplicate=not args.no_dedup,
-  )
+  main()
