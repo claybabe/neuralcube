@@ -77,10 +77,12 @@ pip install -r requirements.txt
   <img src="assets/simulate.png" alt="Screenshot of the GEODE Console" width="680">
 </p>
 Launch with the included pretrained model:
+
 ```bash
 python simulate.py --ckpt trained_models/GEODE_full_geode_onehot_20261219_021424/last_shrunk.pt
 ```
 Or launch with no arguments to open the file picker (supports selecting multiple `.ckpt` / `.pt` models for live ensembling):
+
 ```bash
 python simulate.py
 ```
