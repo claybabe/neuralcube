@@ -1,302 +1,199 @@
 # neuralcube
 
-neural simulations of rubik's cube
+<p align="center">
+  <img src="assets/GEODE.jpg" alt="GEODE — Geodesic Eikonal Orbit-Distributional Equivariance" width="680">
+</p>
 
-## Debian 13
-install prereqs `sudo apt install git python3-venv python3-tk`
+**neuralcube** is a neural-network Rubik's Cube distance predictor, modular search solver, and GPU-accelerated interactive telemetry visualizer built in PyTorch and ModernGL.
 
-clone repo `git clone https://github.com/claybabe/neuralcube`
+Instead of relying on hand-crafted human algorithms or multi-gigabyte precomputed BFS datasets, **neuralcube** trains a lightweight 14.3M-parameter neural network directly on group-theoretic symmetries and exact shortest-path geodesics (**GEODE**), then pairs it with fast batched GPU search (`bi_beam`, `beam`, `astar`) to solve random scrambles, God's-number distance-20 antipodes, and arbitrary start-to-target configurations ($S \to T$) in ~1 second.
 
-`cd neuralcube`
+> **Pretrained model included:** A compact FP16-shrunk GEODE model (`~27.5 MiB`) is included directly in the repository at `trained_models/GEODE_full_geode_onehot_20261219_021424/last_shrunk.pt` so you can launch the interactive simulator or run benchmarks right after cloning.
 
-create environment `python3 -m venv env`
+---
 
-activate environment `source env/bin/activate`
+## GEODE Overview
 
-install requirements `pip install -r requirements.txt`
+**GEODE** (*Geodesic Eikonal Orbit-Distributional Equivariance*) learns both a **21-class exact Half-Turn Metric (HTM) distance distribution** $P(d \mid s)$ for $d \in \{0, \dots, 20\}$ and an **18-move equivariant descent policy** $\pi(a \mid s)$ from raw `(54,)` sticker permutations.
 
-test the cube `python cube.py`
+### Representation & Architecture
+Each cube state is encoded as its 54-sticker color matrix $Q \in \mathbb{R}^{54 \times 6}$ and projected to the strict upper triangle of the pairwise Gram matrix $G = Q Q^\top$ (`1,431` binary same-color pair indicators). This representation is inherently invariant to global color relabeling and transforms cleanly by index permutation under all 48 cube symmetries. The reference `mlp_v1` backbone (`1431 -> 4096 -> 2048`) splits into the distance head (`21` logits) and descent policy head (`18` logits).
 
-build the data `python dataset.py`
+### The Five Pillars
+1. **Subpath-Optimality Reservoir & Auto-Depth Curriculum:** Loads ~1.13M exact distance-20 paths (`htm4.zip`, ~21 MiB in VRAM) and samples random $O_h$ transforms, $\mathbb{Z}_2$ inversions, and contiguous subwords on GPU with zero disk I/O. Every contiguous subword of an optimal geodesic is itself guaranteed optimal, giving exact ground-truth labels across depths $0 \dots 20$ alongside an adaptive per-depth loss curriculum and descent-cone policy supervision.
+2. **48-Fold $O_h$ Symmetry Equivariance:** Enforces distance invariance and action-conjugated policy equivariance across the full octahedral symmetry group $O_h$ (24 proper rotations $SO(3)$ plus 24 mirror reflections) via $\gamma$-blended KL consistency in FP32.
+3. **Distributional Lipschitz Chains & Triangle Cones:** Rolls out non-backtracking random walks rooted across solved, mid-geodesic, and outer-shell states, constraining step-to-step CDF shifts via 1D Wasserstein-1 smoothness ($\vert{}d(s') - d(s)\vert{} \le 1$) and exact triangle-inequality cones $[\vert{}d_0 - m\vert{}, \min(20, d_0 + m)]$.
+4. **One-Sided Distributional Bellman Descent ($\text{Bellman}^+$):** Uses a lagged EMA target network ($\theta^-$) over alternating left ($a \circ S$) and right ($S \circ a$) Cayley neighborhoods to suppress false local minima (sinks) in off-geodesic regions of the cube graph.
+5. **Adaptive Ratio Scheduling & One-Sided PCGrad:** Dynamically balances auxiliary regularizers against supervised geodesic cross-entropy using bias-corrected EMAs with gradient-preserving scalar caps, and projects conflicting regularizer gradients onto the normal plane of the supervised geodesic gradient.
 
-train the model `python model.py`
+### Arbitrary Destination Solving ($S \to T$)
+Because right-acting face turns commute with left-multiplication in the Rubik's Cube group,
 
-evaluate ensembles `python evaluate.py`
+$$(T^{-1} \circ S) \circ M = e \iff S \circ M = T,$$
 
-interactive visual simulation `python simulate.py`
+a single network trained strictly "back to solved" becomes a universal heuristic for **any** reachable target state $T$. Precomputing $T^{-1}$ (`TargetFrame`) and remapping candidate batches via `T_inv[states]` preserves both exact HTM distance and policy move alignment—enabling arbitrary target solving, reverse solving, and meet-in-the-middle bidirectional search with negligible overhead.
 
+---
 
-qaz wsx edc rfv tgb yhn - perform single action
+## Benchmark Highlights
 
-uj ik ol                - rotate the entire cube
+Evaluated with the included Run #2 model (`mlp_v1`, 14.3M params) using 4-view $O_h$ subgroup consensus (`sym_views=4`) on a single NVIDIA RTX 2080 Super:
 
-Home                    - stop solve and reset
+| Suite | Depth | Solver | Solved | Mean Moves | Median | P95 | Mean Time | Throughput |
+| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Random scrambles | 20 | `bi_beam` (`W=512`) | 20 / 20 (100%) | 20.20 | 21.0 | 22.1 | 0.99 s | 106.8k st/s |
+| Random scrambles | 20 | `astar` (`w=3.0`) | 20 / 20 (100%) | 20.00 | 20.5 | 22.1 | 1.23 s | 99.7k st/s |
+| Held-out `htm4` ($S \to T$ arbitrary) | 20 | `bi_beam` (`W=512`) | 20 / 20 (100%) | 23.10 | 23.0 | 25.1 | 1.23 s | 104.5k st/s |
+| Held-out `htm4` ($S \to T$ arbitrary) | 20 | `astar` (`w=3.0`) | 20 / 20 (100%) | 22.90 | 23.0 | 25.0 | 1.58 s | 97.7k st/s |
+| `master_endpoints` (God's-number d=20) | 20 | `beam` (`W=512`) | 991 / 1000 (99.1%) | 22.47 | 22.0 | 25.0 | 1.38 s | 100.7k st/s |
 
-End                     - stop solve
+*(Every reported solution is mathematically verified against the cube group before being counted.)*
 
-Enter                   - start solve attempt
+---
 
-. (period)              - single step of solve
+## Installation
 
-1                       - single step to largest probed distance
+> **CUDA Note:** Training (`geode.py`) and high-throughput search (`evaluate.py`, `simulate.py`) are designed for a CUDA-capable GPU via PyTorch. Ensure your Python environment has a working CUDA-enabled PyTorch installation for your system (CPU execution is supported as a fallback, though significantly slower).
 
-2                       - go to endpoint of path
+### Debian / Linux
+```bash
+sudo apt install git python3-venv python3-tk
+git clone https://github.com/claybabe/neuralcube
+cd neuralcube
 
-3                       - increment to next endpoint
+python3 -m venv env
+source env/bin/activate
+pip install -r requirements.txt
+```
 
+*(On Windows, create and activate a virtual environment via `python -m venv env` and `.\env\Scripts\activate`, then run `pip install -r requirements.txt`.)*
 
+---
 
-# Acknowledgments & Data Credits
+## Usage
 
-This project utilizes dataset assets generated during the God's Number is 20 computational proof:
+### 1. Interactive Visual Simulation (ModernGL Console)
+<p align="center">
+  <img src="assets/simulate.png" alt="Screenshot of the GEODE Console" width="680">
+</p>
+Launch with the included pretrained model:
+```bash
+python simulate.py --ckpt trained_models/GEODE_full_geode_onehot_20261219_021424/last_shrunk.pt
+```
+Or launch with no arguments to open the file picker (supports selecting multiple `.ckpt` / `.pt` models for live ensembling):
+```bash
+python simulate.py
+```
+Useful flags: `--fullscreen`, `--solver bi_beam|beam|astar|blended_greedy|greedy_ev|policy_greedy|mcts`, `--sym-views 48|24|12|8|4|1`, `--endpoints-file <path>`, `--no-glide`, `--glide-ms 140`.
 
-    Dataset: htm4.zip (20-move Half-Turn Metric positions)
+### 2. Build the Master Archive (Required for Training & `htm4` Benchmarks)
+Converts `assets/htm4.zip` into compact memory-mapped binary files (`data/master_archive_data/`):
+```bash
+python dataset.py
+```
+Optional CLI flags:
+```bash
+python dataset.py --input assets/htm4.zip --output data/master_archive_data --chunk-size 50000 --force
+```
 
-    Credits: Tomas Rokicki, Herbert Kociemba, Morley Davidson, and John Dethridge
+### 3. Train a GEODE Model
+```bash
+# Start a new full GEODE run
+python geode.py
 
-    Source: Cube20.org
+# Resume the latest interrupted run automatically (or pass a run directory / .ckpt path)
+python geode.py --resume auto
+```
 
-We are deeply grateful to Tomas Rokicki and the Cube20 team for making these fundamental combinatorial assets available to the Rubik's Cube research community.
+### 4. Shrink Checkpoints for Sharing / Inference
+Strips optimizer states and the training-only EMA network, converting a ~219 MiB Lightning `.ckpt` into a ~27.5 MiB FP16 `.pt` bundle with automatic round-trip numerical verification:
+```bash
+# Opens file picker if --ckpt is omitted
+python shrink.py --ckpt checkpoints/<run_dir>/last.ckpt
 
+# Optional full FP32 (~54.7 MiB)
+python shrink.py --ckpt checkpoints/<run_dir>/last.ckpt --dtype fp32
+```
 
-# Tests
+### 5. Headless Solver Benchmarks
+```bash
+# Compare search solvers on random scrambles
+python evaluate.py \
+  --ckpt trained_models/GEODE_full_geode_onehot_20261219_021424/last_shrunk.pt \
+  --solvers bi_beam beam astar \
+  --sym-views 4 --depths 12 16 20 --num-cases 20
 
-## cube.py
-    --- Testing Notations ---
-    Notation L1 | Cycle Length: 4 | PASSED
-    Notation L2 | Cycle Length: 2 | PASSED
-    Notation L3 | Cycle Length: 4 | PASSED
-    Notation U1 | Cycle Length: 4 | PASSED
-    Notation U2 | Cycle Length: 2 | PASSED
-    Notation U3 | Cycle Length: 4 | PASSED
-    Notation F1 | Cycle Length: 4 | PASSED
-    Notation F2 | Cycle Length: 2 | PASSED
-    Notation F3 | Cycle Length: 4 | PASSED
-    Notation R3 | Cycle Length: 4 | PASSED
-    Notation R2 | Cycle Length: 2 | PASSED
-    Notation R1 | Cycle Length: 4 | PASSED
-    Notation D3 | Cycle Length: 4 | PASSED
-    Notation D2 | Cycle Length: 2 | PASSED
-    Notation D1 | Cycle Length: 4 | PASSED
-    Notation B3 | Cycle Length: 4 | PASSED
-    Notation B2 | Cycle Length: 2 | PASSED
-    Notation B1 | Cycle Length: 4 | PASSED
-    All notation tests passed. Unique states across notation cycles: 19
+# Benchmark arbitrary S -> T targets on held-out htm4 validation geodesics
+python evaluate.py \
+  --ckpt trained_models/GEODE_full_geode_onehot_20261219_021424/last_shrunk.pt \
+  --suite htm4 --arbitrary-targets --solvers bi_beam astar --depths 20 --num-cases 20
 
-    --- Testing Actions & Computing Anti-Actions ---
-    Computed anti_actions: (2, 1, 0, 5, 4, 3, 8, 7, 6, 11, 10, 9, 14, 13, 12, 17, 16, 15)
-    --- Anti-Actions correctly defined ---
+# Evaluate specific endpoints from any .dat, .npy, .txt, or .json collection
+python evaluate.py \
+  --ckpt trained_models/GEODE_full_geode_onehot_20261219_021424/last_shrunk.pt \
+  --endpoints-file data/master_archive_data --endpoint-indices 0:20 --solvers bi_beam astar --per-case
+```
 
-    --- Testing Rotations & Computing Anti-Rotations ---
-    Rotation  0 | Cycle Length: 1 | PASSED
-    Rotation  1 | Cycle Length: 4 | PASSED
-    Rotation  2 | Cycle Length: 2 | PASSED
-    Rotation  3 | Cycle Length: 4 | PASSED
-    Rotation  4 | Cycle Length: 4 | PASSED
-    Rotation  5 | Cycle Length: 2 | PASSED
-    Rotation  6 | Cycle Length: 4 | PASSED
-    Rotation  7 | Cycle Length: 4 | PASSED
-    Rotation  8 | Cycle Length: 2 | PASSED
-    Rotation  9 | Cycle Length: 4 | PASSED
-    Rotation 10 | Cycle Length: 3 | PASSED
-    Rotation 11 | Cycle Length: 3 | PASSED
-    Rotation 12 | Cycle Length: 2 | PASSED
-    Rotation 13 | Cycle Length: 2 | PASSED
-    Rotation 14 | Cycle Length: 2 | PASSED
-    Rotation 15 | Cycle Length: 2 | PASSED
-    Rotation 16 | Cycle Length: 2 | PASSED
-    Rotation 17 | Cycle Length: 3 | PASSED
-    Rotation 18 | Cycle Length: 3 | PASSED
-    Rotation 19 | Cycle Length: 3 | PASSED
-    Rotation 20 | Cycle Length: 3 | PASSED
-    Rotation 21 | Cycle Length: 3 | PASSED
-    Rotation 22 | Cycle Length: 3 | PASSED
-    Rotation 23 | Cycle Length: 2 | PASSED
-    All rotation tests passed. Unique state representations across non-identity rotations: 24
+### 6. Verify Cube Group Axioms
+```bash
+python cube.py
+```
 
-    --- Action Transforms correctly defined ---
+---
 
-    --- Testing Orthogonal Encodings ---
-    All orthogonal encoding tests passed.
+## Interactive Simulation & Controls
 
+`simulate.py` renders the unfolded 2D `9×12` staircase cube net (derived directly from the original hand-numbered physical cube layout) using **ModernGL 3.3 Core** shaders for smooth native 4K performance:
 
-    All tests complete successfully.
+* **Center Arena:** Live cube state with toggleable straight-line planar sticker glide and motion trails, flanked by nestled mini-nets for the **Destination Target ($T$, lower-left)** and **Origin Endpoint ($S$, upper-right)**.
+* **Left Telemetry Column:** Real-time expected distance ($\text{EV}$), MAP/mode, interquartile band ($Q_{25}\text{–}Q_{75}$), Shannon entropy / certainty %, $O_h$ or ensemble standard deviation $\sigma$, 21-bin distance PMF histogram, and a **3D stacked ridgeline waterfall** across all 48 $O_h$ rotations (24 proper rotations in cyan, 24 mirrors in magenta) or ensemble members.
+* **Right Telemetry Column:** Paired 18-move **Policy $\pi(a \mid s)$** vs. **Neighbor $\Delta\text{EV}$** matrix, live EV descent sparkline with uncertainty ribbon and planned trajectory preview, and a move sequence tape.
 
-## dataset.py
+| Keys | Action |
+| :--- | :--- |
+| `Q A Z` · `W S X` · `E D C` · `R F V` · `T G B` · `Y H N` | Perform single HTM face turn (`L`, `U`, `F`, `R`, `D`, `B` × 3 turns) |
+| `U J` · `I K` · `O L` | Rotate the entire cube (rotates active state, origin, and target together) |
+| `Enter` | Start solve / resume playback |
+| `.` (period) | Single step of active solver / plan |
+| `,` (comma) | Undo / step backward |
+| `Space` | Pause / resume playback |
+| `Tab` / `Shift+Tab` | Cycle active solver (`bi_beam`, `beam`, `astar`, `blended_greedy`, `greedy_ev`, `policy_greedy`, `mcts`) |
+| `1` | Single anti-greedy step (largest neighbor $\Delta\text{EV}$) |
+| `2` / `3` / `4` | Reload current endpoint / next endpoint / previous endpoint |
+| `5` | Load fresh random depth-20 scramble |
+| `6` | Cycle $O_h$ symmetry views (`48`, `24`, `12`, `8`, `4`, `1`) |
+| `7` | Cycle 3D waterfall mode (`O_h Dist`, `O_h Policy`, `Ensemble Dist`, `Ensemble Policy`) |
+| `8` | Toggle straight-line sticker glide animation ON / OFF |
+| `[` / `]` | Slower / faster sticker glide speed |
+| `9` / `Shift+9` | Set current state as arbitrary Destination Target $T$ / reset $T$ to Solved |
+| `0` | Swap Origin $S \leftrightarrow$ Destination Target $T$ |
+| `Home` | Stop solver and reset both cube and target to Solved |
+| `End` | Stop solver and clear queued plan |
+| `F11` / `Esc` | Toggle native fullscreen / quit |
 
-    Archive Total Paths: 1,130,279
-    Order (Cycle Length) Distribution:
-      Order   2:   10,842 paths
-      Order   3:       61 paths
-      Order   4:    3,817 paths
-      Order   6:   16,787 paths
-      Order   8:   17,604 paths
-      Order   9:      572 paths
-      Order  10:    1,281 paths
-      Order  12:   92,423 paths
-      Order  14:    1,112 paths
-      Order  16:    2,254 paths
-      Order  18:   51,017 paths
-      Order  20:    4,698 paths
-      Order  21:        3 paths
-      Order  22:       32 paths
-      Order  24:  100,779 paths
-      Order  28:    2,492 paths
-      Order  30:   61,921 paths
-      Order  33:       45 paths
-      Order  35:      354 paths
-      Order  36:   82,504 paths
-      Order  40:   23,062 paths
-      Order  42:   34,442 paths
-      Order  44:    1,557 paths
-      Order  45:    1,174 paths
-      Order  48:   14,436 paths
-      Order  56:   15,734 paths
-      Order  60:   89,342 paths
-      Order  63:    1,667 paths
-      Order  66:    8,321 paths
-      Order  70:    2,954 paths
-      Order  72:   56,198 paths
-      Order  77:       34 paths
-      Order  80:      104 paths
-      Order  84:   43,920 paths
-      Order  90:   62,623 paths
-      Order  99:      198 paths
-      Order 105:    2,639 paths
-      Order 110:       86 paths
-      Order 112:      581 paths
-      Order 120:   49,663 paths
-      Order 126:   31,927 paths
-      Order 132:   11,023 paths
-      Order 140:    1,724 paths
-      Order 144:   10,029 paths
-      Order 154:    2,569 paths
-      Order 165:      367 paths
-      Order 168:   26,970 paths
-      Order 180:   39,176 paths
-      Order 198:   14,069 paths
-      Order 210:   33,583 paths
-      Order 231:      804 paths
-      Order 240:    5,723 paths
-      Order 252:   12,763 paths
-      Order 280:      606 paths
-      Order 315:    1,211 paths
-      Order 330:    6,288 paths
-      Order 336:    4,458 paths
-      Order 360:   14,123 paths
-      Order 420:   13,840 paths
-      Order 462:   15,166 paths
-      Order 495:      232 paths
-      Order 504:    3,568 paths
-      Order 630:    7,748 paths
-      Order 720:    1,655 paths
-      Order 840:    4,899 paths
-      Order 990:    5,795 paths
-      Order 1260:      630 paths
+---
 
-    === Building Dataset in data/precomputed_rubiks_data ===
+## Project Layout
 
-    Per-Order Selection Quotas:
-      Order   2: Target     2 | Available 10,842
-      Order   3: Target     3 | Available     61
-      Order  21: Target     3 | Available      3
-      Order  63: Target     2 | Available  1,667
+* `cube.py` — Core 54-sticker cube permutations, 18 HTM actions, 24 rotations, and 48 $O_h$ action transforms.
+* `cube_ops.py` — Vectorized `(B, 54)` `uint8` group ops, $O_h$ subgroup view tables, `TargetFrame` ($T^{-1} \circ S$) remapping, center alignment, and `BatchCubeEnv`.
+* `dataset.py` — Vectorized `ArchiveProcessor` and zero-copy `MasterArchiveReader` for `htm4.zip`.
+* `geode.py` — GEODE training pipeline, backbone registry, resumable training plans, and unified `.ckpt`/`.pt` inference loader.
+* `evaluators.py` — Model-agnostic `CubeEvaluator` interface (`GeodeModelEvaluator`, `EnsembleEvaluator`, `SplitHeadEvaluator`, `CascadeEvaluator`, `CachedEvaluator`).
+* `solvers.py` — Steppable solvers (`GreedyEV`, `PolicyGreedy`, `BlendedGreedy`, `BeamSearch`, `BidirectionalBeam`, `BatchWeightedAStar`, `MCTS`, and `ReverseSolver`).
+* `evaluate.py` — Headless benchmark CLI across random scrambles, held-out `htm4` geodesics, arbitrary $S \to T$ targets, and custom endpoint collections.
+* `simulate.py` & `gl_renderer.py` — ModernGL 3.3 Core interactive telemetry console and batched SDF/polyline renderer.
+* `shrink.py` — Checkpoint shrinker (`.ckpt` $\to$ compact `.pt`) with automatic round-trip drift verification.
 
-    Total stratified seed paths selected: 10
-    Total fully expanded unique global paths: 960
+---
 
-    Computing endpoints and partitioning train/val paths...
-    Path endpoints: 100%|██████████████████████| 960/960 [00:00<00:00, 15444.43path/s]
-    Split 960 paths -> Train: 864, Val: 96
-    Validation paths anchor set: 1,805 on-path states tracked for disjoint splitting.
+## Acknowledgments & References
 
-    =================================================================
-    MAP PHASE: 2 chunks across 4 workers (Batch size: 800 paths)
-    Memory Budget: 4.0 GB total (~1.00 GB/worker)
-    =================================================================
-    Map BFS Chunks: 100%|████████████████████████████| 2/2 [00:25<00:00, 12.75s/chunk]
-    Map phase completed: 3,266,146 raw records written to 2 chunk files.
+### Dataset & Permission
+* **`htm4.zip` (Distance-20 Half-Turn Metric Positions):** Obtained from [cube20.org](https://cube20.org/), generated during the computational proof of God's Number by **Tomas Rokicki, Herbert Kociemba, Morley Davidson, and John Dethridge** (*"The Diameter of the Rubik's Cube Group Is Twenty"*, SIAM Journal on Discrete Mathematics / SIAM Review). Special thanks to **Tomas Rokicki** for graciously granting permission to rehost `htm4.zip` in this repository.
 
-    =================================================================
-    REDUCE PHASE: Streaming K-way external merge & dataset stratification
-    =================================================================
-    Reduce & Stream Merge: 100%|███| 3266146/3266146 [00:13<00:00, 242191.02records/s]
-
-    Constructing Meta-Group Bins for Training Set...
-
-    ============================================================
-    RAW DISTANCE COUNTS (Training Set):
-      Distance  0:        1 samples
-      Distance  1:       18 samples
-      Distance  2:      243 samples
-      Distance  3:    3,240 samples
-      Distance  4:   40,717 samples
-      Distance  5:  157,044 samples
-      Distance  6:  177,696 samples
-      Distance  7:  183,378 samples
-      Distance  8:  187,920 samples
-      Distance  9:  183,072 samples
-      Distance 10:  189,984 samples
-      Distance 11:  184,800 samples
-      Distance 12:  189,984 samples
-      Distance 13:  186,528 samples
-      Distance 14:  189,984 samples
-      Distance 15:  184,800 samples
-      Distance 16:  189,984 samples
-      Distance 17:  183,072 samples
-      Distance 18:  188,256 samples
-      Distance 19:  184,681 samples
-      Distance 20:  185,475 samples
-      Distance 21:  148,560 samples
-      Distance 22:  110,376 samples
-
-    META-GROUPS DISTANCE BINS & GROUP COUNTS:
-      Group 0: Bins [0, 1, 2, 3, 4] -> Total Count:   44,219 | Weight: 14.6987
-      Group 1: Bins [5, 6, 7, 8, 9] -> Total Count:  889,110 | Weight: 0.7310
-      Group 2: Bins [10, 11, 12, 13, 14] -> Total Count:  941,280 | Weight: 0.6905
-      Group 3: Bins [15, 16, 17, 18] -> Total Count:  746,112 | Weight: 0.8711
-      Group 4: Bins [19, 20, 21, 22] -> Total Count:  629,092 | Weight: 1.0332
-    ============================================================
-
-    === Dataset Pipeline Completed: 3,249,813 Train | 5,121 Val ===
-
-    Train dataset size: 3,249,813 states
-    Val dataset size:   5,121 states
-
-    --- Train Sample [13] ---
-    Input Tensor Shape:  torch.Size([324]) (Expected: 324)
-    Input Value:
-    tensor([1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0.,
-            1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0.,
-            1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0.,
-            0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0.,
-            0., 0., 0., 0., 1., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0.,
-            0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1.,
-            0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0.,
-            0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 0., 0., 1.,
-            0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0.,
-            0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0.,
-            0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0.,
-            0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0., 0.,
-            0., 0., 1., 0., 0., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0.,
-            0., 0., 1., 0., 0., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1., 0.,
-            0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 0., 0., 1., 0.,
-            0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1.,
-            0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 1.,
-            0., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 0., 0., 1.])
-    Target Tensor Shape: torch.Size([23])
-    Target Value:
-    tensor([0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.,
-            0., 0., 0., 0., 0.])
-
-    --- Val Sample [13] ---
-    Input Tensor Shape:  torch.Size([324])
-    Target Tensor Shape: torch.Size([23])
-
-    Class Weights Loaded (Shape torch.Size([23])):
-    tensor([4.7551, 4.7551, 3.2073, 0.8783, 0.2478, 0.5657, 0.5318, 0.5235, 0.5172,
-            0.5240, 0.5292, 0.5366, 0.5292, 0.5341, 0.5292, 0.4777, 0.4712, 0.4800,
-            0.4733, 0.4388, 0.4379, 0.4893, 0.5676])
-
-    Input Dimension:   324
-    Feature Dimension: 6
+### Research Influences
+Several ideas in GEODE and the search stack were directly informed by the following papers:
+* **Jonathan T. Barron et al. (2026)**, *"A Fix for Softmax and Cross-Entropy"* (`arXiv:2610.31642`) — Inspired the cancellation-free FP32 `fixed_log_softmax`, `fixed_cross_entropy`, and `fixed_kl_div` formulations used to avoid Softmax Collapse in high-confidence regimes.
+* **Tianhe Yu, Saurabh Kumar, Abhishek Gupta, Sergey Levine, Karol Hausman, and Chelsea Finn (2020)**, *"Gradient Surgery for Multi-Task Learning"* (NeurIPS 2020, `arXiv:2001.06782`) — Inspired GEODE's one-sided geodesic PCGrad projection for resolving gradient conflict between supervised distance learning and OOD geometric regularizers.
+* **Forest Agostinelli, Stephen McAleer, Alexander Shmakov, and Pierre Baldi (2019)**, *"Solving the Rubik's Cube with Deep Reinforcement Learning and Search"* (DeepCubeA, *Nature Machine Intelligence*) — Informed the batch weighted A\* search implementation and neural cost-to-go framing for permutation puzzles.
