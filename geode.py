@@ -1,6 +1,7 @@
 # 2026 - copyright - all rights reserved - clayton thomas baber
 
 import argparse
+import contextlib
 import copy
 import datetime
 import json
@@ -1508,33 +1509,49 @@ class GeodePredictor(LightningModule):
       return_policy: bool = True,
       return_views: bool = False,
       max_expanded_batch: int = 8192,
-      use_amp: bool = True,
+      use_amp: bool | None = True,
   ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     # High-throughput deterministic O_h inference supporting arbitrary view counts
     # (1, 2, 4, 6, 8, 12, 24, 48) and optional per-view diagnostic stacks.
+    # use_amp=None inherits any outer autocast context (e.g. Lightning validation).
     want_pol = bool(return_policy and self.network.policy_head is not None)
-    use_cuda_amp = bool(use_amp and x.device.type == "cuda")
+    dev_type = x.device.type
+
+    if use_amp is None:
+      amp_ctx = contextlib.nullcontext()
+    elif use_amp:
+      amp_ctx = torch.amp.autocast(
+          device_type="cuda", dtype=torch.float16, enabled=(dev_type == "cuda")
+      )
+    else:
+      amp_ctx = torch.amp.autocast(
+          device_type=dev_type if dev_type in ("cuda", "cpu") else "cpu",
+          enabled=False,
+      )
 
     with torch.inference_mode():
-      x_pairs = self._features_to_gram(x)
-      if not self.cfg.enable_symmetry_consistency:
-        view_indices = (0,)
-      else:
-        view_indices = get_sym_view_indices(sym_views, self.num_symmetries)
-      S = len(view_indices)
-      sym_idx = torch.tensor(view_indices, dtype=torch.long, device=x_pairs.device)
-      selected_perms = self.pair_oh_perms[sym_idx]  # (S, 1431)
-      act_map = self.action_transforms[sym_idx] if want_pol else None  # (S, 18)
+      with amp_ctx:
+        x_pairs = self._features_to_gram(x)
+        if use_amp is False:
+          x_pairs = x_pairs.float()
 
-      # Scale state chunk inversely with S so Beam/A* at S=1 runs full-width GPU batches
-      eff_chunk = max(1, int(max_expanded_batch) // max(1, S))
+        if not self.cfg.enable_symmetry_consistency:
+          view_indices = (0,)
+        else:
+          view_indices = get_sym_view_indices(sym_views, self.num_symmetries)
+        S = len(view_indices)
+        sym_idx = torch.tensor(view_indices, dtype=torch.long, device=x_pairs.device)
+        selected_perms = self.pair_oh_perms[sym_idx]  # (S, 1431)
+        act_map = self.action_transforms[sym_idx] if want_pol else None  # (S, 18)
 
-      all_dist = []
-      all_pol = []
-      all_dist_views = [] if return_views else None
-      all_pol_views = [] if (return_views and want_pol) else None
+        # Scale state chunk inversely with S so Beam/A* at S=1 runs full-width GPU batches
+        eff_chunk = max(1, int(max_expanded_batch) // max(1, S))
 
-      with torch.amp.autocast(device_type="cuda", dtype=torch.float16, enabled=use_cuda_amp):
+        all_dist = []
+        all_pol = []
+        all_dist_views = [] if return_views else None
+        all_pol_views = [] if (return_views and want_pol) else None
+
         for i in range(0, x_pairs.size(0), eff_chunk):
           chunk = x_pairs[i : i + eff_chunk]
           b_cur = chunk.size(0)
@@ -1565,10 +1582,10 @@ class GeodePredictor(LightningModule):
             if return_views:
               all_dist_views.append(d_views)
 
-      dist_inf = torch.cat(all_dist, dim=0)
-      pol_inf = torch.cat(all_pol, dim=0) if want_pol else None
-      dv_inf = torch.cat(all_dist_views, dim=0) if all_dist_views is not None else None
-      pv_inf = torch.cat(all_pol_views, dim=0) if all_pol_views is not None else None
+        dist_inf = torch.cat(all_dist, dim=0)
+        pol_inf = torch.cat(all_pol, dim=0) if want_pol else None
+        dv_inf = torch.cat(all_dist_views, dim=0) if all_dist_views is not None else None
+        pv_inf = torch.cat(all_pol_views, dim=0) if all_pol_views is not None else None
 
     # Clone outside inference_mode so downstream cascades/RL never hit inference-tensor guards
     return (
@@ -1589,7 +1606,7 @@ class GeodePredictor(LightningModule):
         sym_views=sym_views,
         return_policy=return_policy,
         return_views=False,
-        use_amp=False,
+        use_amp=None,
     )
     if return_policy and pol_out is not None:
       return dist_out, pol_out
