@@ -37,17 +37,16 @@ a single network trained strictly "back to solved" becomes a universal heuristic
 
 ## Benchmark Highlights
 
-Evaluated with the included Run #2 model (`mlp_v1`, 14.3M params) using 4-view $O_h$ subgroup consensus (`sym_views=4`) on a single NVIDIA RTX 2080 Super:
+Evaluated with the included FP16-shrunk Run #2 model (`mlp_v1`, 14.3M params, `27.5 MiB`) using 4-view $O_h$ subgroup consensus (`sym_views=4`), canonical opposite-face pruning, and **no endgame table** (`target_shell=0`) on a single NVIDIA RTX 2080 Super:
 
-| Suite | Depth | Solver | Solved | Mean Moves | Median | P95 | Mean Time | Throughput |
-| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Random scrambles | 20 | `bi_beam` (`W=512`) | 20 / 20 (100%) | 20.20 | 21.0 | 22.1 | 0.99 s | 106.8k st/s |
-| Random scrambles | 20 | `astar` (`w=3.0`) | 20 / 20 (100%) | 20.00 | 20.5 | 22.1 | 1.23 s | 99.7k st/s |
-| Held-out `htm4` ($S \to T$ arbitrary) | 20 | `bi_beam` (`W=512`) | 20 / 20 (100%) | 23.10 | 23.0 | 25.1 | 1.23 s | 104.5k st/s |
-| Held-out `htm4` ($S \to T$ arbitrary) | 20 | `astar` (`w=3.0`) | 20 / 20 (100%) | 22.90 | 23.0 | 25.0 | 1.58 s | 97.7k st/s |
-| `master_endpoints` (God's-number d=20) | 20 | `beam` (`W=512`) | 991 / 1000 (99.1%) | 22.47 | 22.0 | 25.0 | 1.38 s | 100.7k st/s |
+| Suite (`N = 10,000`) | Solver | Solved | Mean Moves | Median | P95 | Min | Mean Time | Median Time | Throughput |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Random scrambles (`d=42`) | `astar` (`w=3.0`, `B=512`) | **10,000 / 10,000 (100.0%)** | 20.70 | 21.0 | 23.0 | 15 | 0.74 s | 0.72 s | 164.6k st/s |
+| Random scrambles (`d=42`) | `beam` (`W=512`) | 9,918 / 10,000 (99.18%) | 20.73 | 21.0 | 23.0 | 15 | 0.62 s | 0.62 s | 191.1k st/s |
+| `master_endpoints` (`d=20` antipodes) | `astar` (`w=3.0`, `B=512`) | **10,000 / 10,000 (100.0%)** | 22.38 | 22.0 | 25.0 | 20 | 0.82 s | 0.77 s | 164.3k st/s |
+| `master_endpoints` (`d=20` antipodes) | `beam` (`W=512`) | 9,902 / 10,000 (99.02%) | 22.43 | 22.0 | 25.0 | 20 | 0.68 s | 0.67 s | 190.1k st/s |
 
-*(Every reported solution is mathematically verified against the cube group before being counted.)*
+*(Every reported solution is algebraically reduced to canonical normal form and mathematically verified against the cube group before being counted. Disabling canonical pruning via `--no-canonical` shaves ~0.04 moves off mean solution length—`20.66` random / `22.34` antipodes for `astar` at 100.0% solved—at the cost of ~7–9% longer solve times.)*
 
 ---
 

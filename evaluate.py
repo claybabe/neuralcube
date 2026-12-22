@@ -491,6 +491,8 @@ def default_max_steps_for(solver_name: str) -> int:
 def build_cli_solver(name: str, sym_views: int, args: argparse.Namespace):
   base = name[len("reverse:"):] if name.startswith("reverse:") else name
   kw: dict[str, Any] = {"sym_views": sym_views}
+  if base in ("beam", "bi_beam", "astar"):
+    kw["canonical_pruning"] = not getattr(args, "no_canonical", False)
   if base in ("greedy_ev", "blended_greedy", "beam", "bi_beam", "astar"):
     kw["heuristic"] = args.heuristic
     kw["quantile_q"] = args.quantile_q
@@ -567,6 +569,7 @@ def parse_args() -> argparse.Namespace:
   p.add_argument("--beam-policy-weight", type=float, default=0.0)
   p.add_argument("--beam-top-k", type=int, default=None, help="Optional policy top-k cap inside beam search.")
   p.add_argument("--target-shell", type=int, default=0, help="Optional exact BFS target shell depth for beam/astar (0..4).")
+  p.add_argument("--no-canonical", action="store_true", help="Disable canonical opposite-face pruning in beam/bi_beam/astar.")
   p.add_argument("--bwd-shell", type=int, default=3, help="Exact BFS target shell depth for bi_beam (default 3 = 3,502 states).")
   p.add_argument("--bwd-beam-steps", type=int, default=2, help="Guided backward beam layers beyond shell for bi_beam.")
   p.add_argument("--astar-batch", type=int, default=512)

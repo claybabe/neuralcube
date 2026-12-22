@@ -14,13 +14,16 @@ import numpy as np
 import torch
 
 from cube_ops import (
+    CANONICAL_MOVES_NP,
     NON_BT_MOVES_NP,
+    OPPOSITE_FACE,
     TargetFrame,
     apply_action,
     apply_word,
     as_state_u8,
     expand_neighbors,
     invert_word,
+    simplify_word,
 )
 from evaluators import CubeEvaluator, EvalOutput
 
@@ -137,7 +140,7 @@ def _get_bfs_shell(
     root: np.ndarray,
     max_depth: int,
 ) -> tuple[dict[bytes, tuple[bytes | None, int, int]], list[np.ndarray], list[bytes], list[int]]:
-  """Builds or fetches an exact BFS sphere around `root` up to `max_depth` (0 GPU evals)."""
+  """Builds or fetches an exact canonical BFS sphere around `root` up to `max_depth` (0 GPU evals)."""
   depth = max(0, int(max_depth))
   root_arr = as_state_u8(root)
   root_key = root_arr.tobytes()
@@ -158,7 +161,7 @@ def _get_bfs_shell(
     nxt_keys: list[bytes] = []
     nxt_faces: list[int] = []
     for i, (pk, pf) in enumerate(zip(frontier_keys, frontier_faces)):
-      acts = NON_BT_MOVES_NP[pf] if pf >= 0 else range(18)
+      acts = CANONICAL_MOVES_NP[pf] if pf >= 0 else range(18)
       for a_raw in acts:
         a = int(a_raw)
         ns = nbrs_all[i, a]
@@ -284,6 +287,13 @@ class BaseSolver(ABC):
       status = last_snap.status
       final_state = last_snap.active_state.copy()
       metrics = dict(last_snap.metrics)
+
+    if solved and actions:
+      raw_len = len(actions)
+      actions = simplify_word(actions)
+      if len(actions) < raw_len:
+        metrics["raw_num_moves"] = float(raw_len)
+        metrics["moves_simplified"] = float(raw_len - len(actions))
 
     nodes_expanded = int(metrics.get("nodes_expanded", 0))
     states_evaluated = int(metrics.get("states_evaluated", 0))
@@ -591,7 +601,7 @@ class BlendedGreedySolver(_TrajectoryGreedyBase):
 
 @register_solver("beam")
 class BeamSearchSolver(BaseSolver):
-  """Batched GPU Beam Search with deduplication, optional policy blending, and optional BFS target shell."""
+  """Batched GPU Beam Search with canonical pruning, deduplication, optional policy blending, and optional BFS target shell."""
 
   def __init__(
       self,
@@ -603,6 +613,7 @@ class BeamSearchSolver(BaseSolver):
       policy_weight: float = 0.0,
       top_k_policy: int | None = None,
       target_shell_depth: int = 0,
+      canonical_pruning: bool = True,
   ):
     self.beam_width = max(1, int(beam_width))
     self.sym_views = sym_views
@@ -611,6 +622,7 @@ class BeamSearchSolver(BaseSolver):
     self.policy_weight = float(policy_weight)
     self.top_k_policy = None if top_k_policy is None else max(1, min(18, int(top_k_policy)))
     self.target_shell_depth = max(0, int(target_shell_depth))
+    self.canonical_pruning = bool(canonical_pruning)
 
   def iter_steps(
       self,
@@ -640,7 +652,7 @@ class BeamSearchSolver(BaseSolver):
     if self.target_shell_depth > 0:
       shell_visited, _, _, _ = _get_bfs_shell(frame.target, self.target_shell_depth)
       if s_key in shell_visited:
-        sol_path = invert_word(_reconstruct_path(shell_visited, s_key))
+        sol_path = simplify_word(invert_word(_reconstruct_path(shell_visited, s_key)))
         cur_eval = evaluator.evaluate(frame.target, target=frame, sym_views=self.sym_views, return_diagnostics=emit_internals) if emit_internals else None
         yield StepSnapshot(
             step=0, active_state=frame.target.copy(), target_state=frame.target.copy(),
@@ -649,6 +661,7 @@ class BeamSearchSolver(BaseSolver):
         )
         return
 
+    move_table = CANONICAL_MOVES_NP if self.canonical_pruning else NON_BT_MOVES_NP
     visited: dict[bytes, tuple[bytes | None, int, int]] = {s_key: (None, -1, 0)}
     frontier_states, frontier_keys, frontier_faces = [s], [s_key], [-1]
     frontier_pols: np.ndarray | None = None
@@ -669,17 +682,19 @@ class BeamSearchSolver(BaseSolver):
       nodes_expanded += len(frontier_states)
 
       cand_states, cand_keys, cand_faces, cand_log_pols = [], [], [], []
-      best_hit_key: bytes | None = None
-      best_hit_len = 10**9
+      best_sol_path: list[int] | None = None
 
       for i, (p_key, p_face) in enumerate(zip(frontier_keys, frontier_faces)):
         if self.top_k_policy is not None and frontier_pols is not None:
           row_p = frontier_pols[i].copy()
           if p_face >= 0:
             row_p[3 * p_face : 3 * p_face + 3] = -1.0
-          valid_acts = np.argsort(-row_p)[: self.top_k_policy]
+            if self.canonical_pruning and p_face > OPPOSITE_FACE[p_face]:
+              opp_f = OPPOSITE_FACE[p_face]
+              row_p[3 * opp_f : 3 * opp_f + 3] = -1.0
+          valid_acts = [int(a) for a in np.argsort(-row_p)[: self.top_k_policy] if row_p[int(a)] >= 0.0]
         elif p_face >= 0:
-          valid_acts = NON_BT_MOVES_NP[p_face]
+          valid_acts = move_table[p_face]
         else:
           valid_acts = range(18)
 
@@ -692,24 +707,23 @@ class BeamSearchSolver(BaseSolver):
           visited[nk] = (p_key, a, depth)
           if shell_visited is not None:
             if nk in shell_visited:
-              tot = depth + shell_visited[nk][2]
-              if tot < best_hit_len:
-                best_hit_len, best_hit_key = tot, nk
+              cand_sol = simplify_word(_reconstruct_path(visited, nk) + invert_word(_reconstruct_path(shell_visited, nk)))
+              if best_sol_path is None or len(cand_sol) < len(best_sol_path):
+                best_sol_path = cand_sol
           elif nk == frame.target_key:
-            best_hit_len, best_hit_key = depth, nk
+            cand_sol = simplify_word(_reconstruct_path(visited, nk))
+            if best_sol_path is None or len(cand_sol) < len(best_sol_path):
+              best_sol_path = cand_sol
           cand_states.append(ns)
           cand_keys.append(nk)
           cand_faces.append(a // 3)
           cand_log_pols.append(math.log(max(float(frontier_pols[i, a]), 1e-6)) if (self.policy_weight > 0.0 and frontier_pols is not None) else 0.0)
 
-      if best_hit_key is not None:
-        sol_path = _reconstruct_path(visited, best_hit_key)
-        if shell_visited is not None:
-          sol_path = sol_path + invert_word(_reconstruct_path(shell_visited, best_hit_key))
+      if best_sol_path is not None:
         cur_eval = evaluator.evaluate(frame.target, target=frame, sym_views=self.sym_views, return_diagnostics=emit_internals) if emit_internals else None
         yield StepSnapshot(
             step=depth, active_state=frame.target.copy(), target_state=frame.target.copy(),
-            eval_out=cur_eval, chosen_action=sol_path[-1] if sol_path else None, path_so_far=sol_path,
+            eval_out=cur_eval, chosen_action=best_sol_path[-1] if best_sol_path else None, path_so_far=best_sol_path,
             done=True, solved=True, status="solved",
             metrics={"nodes_expanded": nodes_expanded, "states_evaluated": states_evaluated, "frontier_size": len(frontier_states), "best_ev": 0.0, "elapsed_ms": (time.perf_counter() - t0) * 1000.0},
         )
@@ -757,13 +771,10 @@ class BeamSearchSolver(BaseSolver):
 @register_solver("bi_beam")
 class BidirectionalBeamSolver(BaseSolver):
   """
-  Asymmetric Meet-in-the-Middle Bidirectional Beam Search:
-    1. Builds (or fetches cached) exact BFS target sphere around T up to `target_shell_depth`
-       (default 3 => 3,502 states, ~6 ms CPU, 0 GPU evals, 100% coverage near T).
-    2. Optionally expands `bwd_beam_steps` guided backward layers from the shell toward S
-       using TargetFrame(S) to catch mid-depth collisions early.
-    3. Runs a full-budget forward beam from S aiming at TargetFrame(T) until any node collides
-       with either the guided backward funnel or the 100%-complete target sphere.
+  Asymmetric Meet-in-the-Middle Bidirectional Beam Search with canonical pruning & seam simplification:
+    1. Builds (or fetches cached) exact canonical BFS target sphere around T up to `target_shell_depth`.
+    2. Optionally expands `bwd_beam_steps` guided backward layers from the shell toward S using TargetFrame(S).
+    3. Runs a full-budget forward beam from S aiming at TargetFrame(T) until colliding with the backward set.
   """
 
   def __init__(
@@ -776,6 +787,7 @@ class BidirectionalBeamSolver(BaseSolver):
       target_shell_depth: int = 3,
       bwd_beam_steps: int = 2,
       policy_weight: float = 0.0,
+      canonical_pruning: bool = True,
   ):
     self.beam_width = max(1, int(beam_width))
     self.sym_views = sym_views
@@ -784,6 +796,7 @@ class BidirectionalBeamSolver(BaseSolver):
     self.target_shell_depth = max(0, int(target_shell_depth))
     self.bwd_beam_steps = max(0, int(bwd_beam_steps))
     self.policy_weight = float(policy_weight)
+    self.canonical_pruning = bool(canonical_pruning)
 
   def iter_steps(
       self,
@@ -811,13 +824,14 @@ class BidirectionalBeamSolver(BaseSolver):
       )
       return
 
+    move_table = CANONICAL_MOVES_NP if self.canonical_pruning else NON_BT_MOVES_NP
     nodes_expanded, states_evaluated = 0, 0
 
-    # Phase 1: Exact BFS target sphere around T (cached across solves sharing target T)
+    # Phase 1: Exact canonical BFS target sphere around T (cached across solves sharing target T)
     shell_vis, bwd_states, bwd_keys, bwd_faces = _get_bfs_shell(t, self.target_shell_depth)
     bwd_depth = self.target_shell_depth
     if s_key in shell_vis:
-      full_path = invert_word(_reconstruct_path(shell_vis, s_key))
+      full_path = simplify_word(invert_word(_reconstruct_path(shell_vis, s_key)))
       cur_eval = evaluator.evaluate(t, target=fwd_frame, sym_views=self.sym_views, return_diagnostics=emit_internals) if emit_internals else None
       yield StepSnapshot(
           step=0, active_state=t.copy(), target_state=t.copy(),
@@ -850,7 +864,7 @@ class BidirectionalBeamSolver(BaseSolver):
         nodes_expanded += len(bwd_states)
         c_states, c_keys, c_faces = [], [], []
         for i, (pk, pf) in enumerate(zip(bwd_keys, bwd_faces)):
-          acts = NON_BT_MOVES_NP[pf] if pf >= 0 else range(18)
+          acts = move_table[pf] if pf >= 0 else range(18)
           for a_raw in acts:
             a = int(a_raw)
             ns = nbrs_b[i, a]
@@ -859,7 +873,7 @@ class BidirectionalBeamSolver(BaseSolver):
               continue
             bwd_visited[nk] = (pk, a, bwd_depth)
             if nk == s_key:
-              full_path = invert_word(_reconstruct_path(bwd_visited, s_key))
+              full_path = simplify_word(invert_word(_reconstruct_path(bwd_visited, s_key)))
               cur_eval = evaluator.evaluate(t, target=fwd_frame, sym_views=self.sym_views, return_diagnostics=emit_internals) if emit_internals else None
               yield StepSnapshot(
                   step=0, active_state=t.copy(), target_state=t.copy(),
@@ -908,10 +922,10 @@ class BidirectionalBeamSolver(BaseSolver):
 
       cand_states, cand_keys, cand_faces, cand_log_pols = [], [], [], []
       best_meet_key: bytes | None = None
-      best_meet_len = 10**9
+      best_full_path: list[int] | None = None
 
       for i, (p_key, p_face) in enumerate(zip(fwd_keys, fwd_faces)):
-        valid_acts = NON_BT_MOVES_NP[p_face] if p_face >= 0 else range(18)
+        valid_acts = move_table[p_face] if p_face >= 0 else range(18)
         for a_raw in valid_acts:
           a = int(a_raw)
           ns = nbrs_all[i, a]
@@ -920,20 +934,19 @@ class BidirectionalBeamSolver(BaseSolver):
             continue
           fwd_visited[nk] = (p_key, a, fwd_depth)
           if nk in bwd_visited:
-            total_len = fwd_depth + bwd_visited[nk][2]
-            if total_len < best_meet_len:
-              best_meet_len, best_meet_key = total_len, nk
+            cand_full = simplify_word(_reconstruct_path(fwd_visited, nk) + invert_word(_reconstruct_path(bwd_visited, nk)))
+            if best_full_path is None or len(cand_full) < len(best_full_path):
+              best_full_path, best_meet_key = cand_full, nk
           cand_states.append(ns)
           cand_keys.append(nk)
           cand_faces.append(a // 3)
           cand_log_pols.append(math.log(max(float(fwd_pols[i, a]), 1e-6)) if (need_policy and fwd_pols is not None) else 0.0)
 
-      if best_meet_key is not None:
-        full_path = _reconstruct_path(fwd_visited, best_meet_key) + invert_word(_reconstruct_path(bwd_visited, best_meet_key))
+      if best_full_path is not None and best_meet_key is not None:
         cur_eval = evaluator.evaluate(t, target=fwd_frame, sym_views=self.sym_views, return_diagnostics=emit_internals) if emit_internals else None
         yield StepSnapshot(
             step=step, active_state=t.copy(), target_state=t.copy(),
-            eval_out=cur_eval, chosen_action=full_path[-1] if full_path else None, path_so_far=full_path,
+            eval_out=cur_eval, chosen_action=best_full_path[-1] if best_full_path else None, path_so_far=best_full_path,
             done=True, solved=True, status="solved",
             metrics={
                 "nodes_expanded": nodes_expanded, "states_evaluated": states_evaluated,
@@ -991,7 +1004,7 @@ class BidirectionalBeamSolver(BaseSolver):
 
 @register_solver("astar")
 class BatchWeightedAStarSolver(BaseSolver):
-  """DeepCubeA-style Batch Weighted A* minimizing f(s) = g(s) + heuristic_weight * h(s)."""
+  """DeepCubeA-style Batch Weighted A* minimizing f(s) = g(s) + heuristic_weight * h(s) with canonical pruning."""
 
   def __init__(
       self,
@@ -1002,6 +1015,7 @@ class BatchWeightedAStarSolver(BaseSolver):
       heuristic: str = "ev",
       quantile_q: float = 0.25,
       target_shell_depth: int = 0,
+      canonical_pruning: bool = True,
   ):
     self.batch_size = max(1, int(batch_size))
     self.heuristic_weight = float(heuristic_weight)
@@ -1009,6 +1023,7 @@ class BatchWeightedAStarSolver(BaseSolver):
     self.heuristic = heuristic
     self.quantile_q = float(quantile_q)
     self.target_shell_depth = max(0, int(target_shell_depth))
+    self.canonical_pruning = bool(canonical_pruning)
 
   def iter_steps(
       self,
@@ -1038,7 +1053,7 @@ class BatchWeightedAStarSolver(BaseSolver):
     if self.target_shell_depth > 0:
       shell_visited, _, _, _ = _get_bfs_shell(frame.target, self.target_shell_depth)
       if s_key in shell_visited:
-        sol_path = invert_word(_reconstruct_path(shell_visited, s_key))
+        sol_path = simplify_word(invert_word(_reconstruct_path(shell_visited, s_key)))
         cur_eval = evaluator.evaluate(frame.target, target=frame, sym_views=self.sym_views, return_diagnostics=emit_internals) if emit_internals else None
         yield StepSnapshot(
             step=0, active_state=frame.target.copy(), target_state=frame.target.copy(),
@@ -1047,6 +1062,7 @@ class BatchWeightedAStarSolver(BaseSolver):
         )
         return
 
+    move_table = CANONICAL_MOVES_NP if self.canonical_pruning else NON_BT_MOVES_NP
     root_h = float(_extract_heuristic(evaluator.evaluate(s, target=frame, sym_views=self.sym_views, return_policy=False), self.heuristic, self.quantile_q)[0])
     visited: dict[bytes, tuple[bytes | None, int, int]] = {s_key: (None, -1, 0)}
     tie = 0
@@ -1076,12 +1092,11 @@ class BatchWeightedAStarSolver(BaseSolver):
       nbrs_all = expand_neighbors(np.stack(pop_states, axis=0))
       nodes_expanded += len(pop_states)
       cand_states, cand_keys, cand_gs, cand_faces = [], [], [], []
-      best_hit_key: bytes | None = None
-      best_hit_len = 10**9
+      best_sol_path: list[int] | None = None
 
       for i, (p_key, p_g, p_face) in enumerate(zip(pop_keys, pop_gs, pop_faces)):
         ng = p_g + 1
-        valid_acts = NON_BT_MOVES_NP[p_face] if p_face >= 0 else range(18)
+        valid_acts = move_table[p_face] if p_face >= 0 else range(18)
         for a_raw in valid_acts:
           a = int(a_raw)
           ns = nbrs_all[i, a]
@@ -1092,25 +1107,23 @@ class BatchWeightedAStarSolver(BaseSolver):
           visited[nk] = (p_key, a, ng)
           if shell_visited is not None:
             if nk in shell_visited:
-              tot = ng + shell_visited[nk][2]
-              if tot < best_hit_len:
-                best_hit_len, best_hit_key = tot, nk
+              cand_sol = simplify_word(_reconstruct_path(visited, nk) + invert_word(_reconstruct_path(shell_visited, nk)))
+              if best_sol_path is None or len(cand_sol) < len(best_sol_path):
+                best_sol_path = cand_sol
           elif nk == frame.target_key:
-            if ng < best_hit_len:
-              best_hit_len, best_hit_key = ng, nk
+            cand_sol = simplify_word(_reconstruct_path(visited, nk))
+            if best_sol_path is None or len(cand_sol) < len(best_sol_path):
+              best_sol_path = cand_sol
           cand_states.append(ns)
           cand_keys.append(nk)
           cand_gs.append(ng)
           cand_faces.append(a // 3)
 
-      if best_hit_key is not None:
-        sol_path = _reconstruct_path(visited, best_hit_key)
-        if shell_visited is not None:
-          sol_path = sol_path + invert_word(_reconstruct_path(shell_visited, best_hit_key))
+      if best_sol_path is not None:
         cur_eval = evaluator.evaluate(frame.target, target=frame, sym_views=self.sym_views, return_diagnostics=emit_internals) if emit_internals else None
         yield StepSnapshot(
             step=it, active_state=frame.target.copy(), target_state=frame.target.copy(),
-            eval_out=cur_eval, chosen_action=sol_path[-1] if sol_path else None, path_so_far=sol_path,
+            eval_out=cur_eval, chosen_action=best_sol_path[-1] if best_sol_path else None, path_so_far=best_sol_path,
             done=True, solved=True, status="solved",
             metrics={"nodes_expanded": nodes_expanded, "states_evaluated": states_evaluated, "open_size": float(len(heap)), "best_ev": 0.0, "elapsed_ms": (time.perf_counter() - t0) * 1000.0},
         )
@@ -1474,7 +1487,7 @@ class MCTSSolver(BaseSolver):
 # ==============================================================================
 
 class ReverseSolver(BaseSolver):
-  """Runs any BaseSolver backwards from Target -> Start and inverts the solution."""
+  """Runs any BaseSolver backwards from Target -> Start and returns the simplified inverted solution."""
 
   def __init__(self, inner: BaseSolver):
     self.inner = inner
@@ -1498,7 +1511,7 @@ class ReverseSolver(BaseSolver):
         max_steps=max_steps, max_nodes=max_nodes,
         emit_internals=emit_internals, record_training_data=False,
     ):
-      fwd_path = invert_word(snap.path_so_far) if snap.solved else list(snap.path_so_far)
+      fwd_path = simplify_word(invert_word(snap.path_so_far)) if snap.solved else list(snap.path_so_far)
       yield StepSnapshot(
           step=snap.step,
           active_state=frame.target.copy() if snap.solved else snap.active_state.copy(),

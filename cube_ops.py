@@ -28,6 +28,36 @@ NON_BT_MOVES_NP: np.ndarray = np.array(
     dtype=np.int64,
 )  # (6, 15)
 
+def _derive_face_tables() -> tuple[tuple[int, ...], tuple[int, ...], tuple[tuple[int, ...], ...]]:
+  """Derives opposite commuting faces, axis IDs, and canonical next-move lists directly from Cube.actions."""
+  opp = [-1] * 6
+  for f1 in range(6):
+    a1 = ACTIONS_NP[3 * f1]
+    for f2 in range(6):
+      if f1 == f2:
+        continue
+      a2 = ACTIONS_NP[3 * f2]
+      if np.array_equal(a1[a2], a2[a1]):
+        opp[f1] = f2
+        break
+    if opp[f1] < 0:
+      raise RuntimeError(f"Could not identify commuting opposite face for face {f1} from Cube.actions.")
+  opp_t = tuple(opp)
+  axis_t = tuple(min(f, opp_t[f]) for f in range(6))
+  canon = []
+  for f in range(6):
+    forbidden = {f}
+    if f > opp_t[f]:
+      forbidden.add(opp_t[f])
+    canon.append(tuple(a for a in range(18) if (a // 3) not in forbidden))
+  return opp_t, axis_t, tuple(canon)
+
+
+OPPOSITE_FACE, FACE_AXIS, CANONICAL_MOVES = _derive_face_tables()
+CANONICAL_MOVES_NP: tuple[np.ndarray, ...] = tuple(
+    np.array(moves, dtype=np.int64) for moves in CANONICAL_MOVES
+)  # 15 moves after L/U/F (faces 0..2), 12 moves after R/D/B (faces 3..5)
+
 # Action index -> notation string ("L1" .. "B1")
 ACTION_NAMES: tuple[str, ...] = tuple(
     name for name, _ in sorted(Cube.notation.items(), key=lambda kv: kv[1])
@@ -156,6 +186,39 @@ def apply_word(state: np.ndarray | Sequence[int], word: Iterable[int]) -> np.nda
 def invert_word(word: Sequence[int]) -> list[int]:
   """Returns the exact inverse move sequence M^{-1}."""
   return [int(ANTI_ACTIONS_NP[int(a)]) for a in reversed(word)]
+
+
+def simplify_word(word: Sequence[int]) -> list[int]:
+  """
+  Algebraically reduces an HTM action sequence to canonical normal form in O(n):
+    - Merges same-face quarter-turns mod 4 (e.g. U1 U1 -> U2, U1 U3 -> cancel)
+    - Commutes opposite-face pairs into canonical order (L before R, U before D, F before B)
+    - Collapses cascading cancellations across emptied axis blocks (e.g. U1 R2 R2 U1 -> U2)
+  """
+  stack: list[list[int]] = []  # [axis_face_lo, q_lo (0..3), q_hi (0..3)]
+  for a_raw in word:
+    a = int(a_raw)
+    f = a // 3
+    q = (a % 3) + 1
+    ax = FACE_AXIS[f]
+    is_hi = (f != ax)
+    if stack and stack[-1][0] == ax:
+      if is_hi:
+        stack[-1][2] = (stack[-1][2] + q) & 3
+      else:
+        stack[-1][1] = (stack[-1][1] + q) & 3
+      if stack[-1][1] == 0 and stack[-1][2] == 0:
+        stack.pop()
+    else:
+      stack.append([ax, 0, q] if is_hi else [ax, q, 0])
+
+  out: list[int] = []
+  for ax, q_lo, q_hi in stack:
+    if q_lo:
+      out.append(3 * ax + (q_lo - 1))
+    if q_hi:
+      out.append(3 * OPPOSITE_FACE[ax] + (q_hi - 1))
+  return out
 
 
 def find_rotation_index(state: np.ndarray | Sequence[int]) -> int:
